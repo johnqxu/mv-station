@@ -1,0 +1,48 @@
+shot_sizes:
+  extreme_wide: 大远景 / 航拍全景
+  wide: 全景
+  medium_wide: 中全景
+  medium: 中景
+  medium_close: 中近景
+  close_up: 特写
+  extreme_close: 大特写
+
+camera_moves:
+  static: 固定机位
+  slow_push_in: 缓慢推进
+  fast_push_in: 快速突进
+  pull_out: 缓慢拉远
+  pan_left: 向左横摇
+  pan_right: 向右横摇
+  tilt_up: 向上仰摇
+  tilt_down: 向下俯摇
+  tracking_follow: 侧面跟拍
+  orbit_around: 环绕推拍
+  handheld_shake: 手持微震
+
+lighting_styles:
+  - 湿润霓虹冷暖对撞（青蓝主调+洋红边缘光）
+  - 逆光黄金时刻轮廓光
+  - 阴雨路灯顶光与水面反光
+  - 赛博激光体积光与烟雾散射
+  - 胶片高反差硬光与深阴影
+  - 柔和散射晨雾与冷灰空气透视
+
+transitions:
+  cut: 踩点硬切
+  crossfade: 柔光叠化
+  fade_black: 渐黑转场
+  flash_white: 闪白冲击
+  whip_blur: 甩镜动态模糊
+
+banned_abstract_words:
+  - 仿佛感受到
+  - 内心深处
+  - 无尽的悲伤
+  - 命运的羁绊
+  - 灵魂的呼唤
+  - 难以言喻
+  - 充满哲理
+  - 宿命感
+  - 岁月静好
+  - 心理活动

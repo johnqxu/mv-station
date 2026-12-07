@@ -1,0 +1,71 @@
+"""Pydantic schemas for MV 导演台 File-First data contracts."""
+
+from mv_studio.schemas.eval import (
+    DiffReport,
+    EvalLogEntry,
+    ShotDiffItem,
+    ValidationIssue,
+    ValidationReport,
+    VariantMetrics,
+)
+from mv_studio.schemas.music import (
+    EnergyPoint,
+    LyricLine,
+    MusicSection,
+    MusicStructure,
+    RefinedSectionItem,
+    RefinedSectionsPlan,
+    SectionHistory,
+    SectionReasonItem,
+    SectionRole,
+    SectionSnapshot,
+)
+from mv_studio.schemas.project import (
+    BriefConfig,
+    ModeConfig,
+    ModelServiceStatus,
+    ProjectConfig,
+    ProjectSummary,
+)
+from mv_studio.schemas.storyboard import (
+    KeyframeItem,
+    KeyframeStrategy,
+    ResolvedShot,
+    Shot,
+    StoryboardDocument,
+    TransitionSpec,
+    VideoSpec,
+    resolve_shot_media_level,
+)
+
+__all__ = [
+    "BriefConfig",
+    "DiffReport",
+    "EnergyPoint",
+    "EvalLogEntry",
+    "KeyframeItem",
+    "KeyframeStrategy",
+    "LyricLine",
+    "ModeConfig",
+    "ModelServiceStatus",
+    "MusicSection",
+    "MusicStructure",
+    "ProjectConfig",
+    "ProjectSummary",
+    "RefinedSectionItem",
+    "RefinedSectionsPlan",
+    "ResolvedShot",
+    "SectionHistory",
+    "SectionReasonItem",
+    "SectionRole",
+    "SectionSnapshot",
+    "Shot",
+    "ShotDiffItem",
+    "StoryboardDocument",
+    "TransitionSpec",
+    "ValidationIssue",
+    "ValidationReport",
+    "VariantMetrics",
+    "VideoSpec",
+    "resolve_shot_media_level",
+]

@@ -1,0 +1,102 @@
+version: "1.0"
+title: 歌曲段落结构与 MV 视觉画面倾向知识库
+description: |
+  标准音乐段落结构（Intro / Verse / Pre-Chorus / Chorus / Interlude / Bridge / Outro）
+  对应的情绪作用、MV 景别构图、运镜节奏、转场倾向与 MiniMax H3 关键帧策略指导。
+  供人工导演参考，也作为本机 Qwen4 35B 与外部 Agent 生成分镜脚本的核心领域知识。
+
+sections:
+  intro:
+    name_zh: 前奏
+    aliases: ["Intro", "序曲", "开场器乐"]
+    musical_role: 纯器乐定场开篇，建立全曲情绪底色、时代/空间背景与音色质感，通常尚未出现主唱人声。
+    mv_visual_tendency: 定场建立世界观与核心环境氛围，宜少而稳，给观众进入空间的时间，避免一上来就频繁闪切。
+    recommended_shot_sizes: ["extreme_wide", "wide"]
+    recommended_camera_moves: ["slow_push_in", "pan_left", "pan_right", "tilt_up"]
+    recommended_transitions: ["fade_black", "crossfade"]
+    recommended_keyframe_mode: fl2v
+    pacing_note: 单镜偏舒展（3.5s - 6.0s），常以渐黑入场、由全景环境向主体推进。
+
+  verse:
+    name_zh: 主歌
+    aliases: ["Verse", "A 段", "叙事段"]
+    musical_role: 旋律克制平缓、编曲留白较多，负责讲故事、铺陈人物处境与细节，通常主歌 1 与主歌 2 歌词不同。
+    mv_visual_tendency: 叙事与细节刻画为主；人物模式用中景/中近景交代主体动作与神态，奇观模式展示空间细节与纹理推进。
+    recommended_shot_sizes: ["wide", "medium_wide", "medium", "medium_close"]
+    recommended_camera_moves: ["slow_push_in", "tracking_follow", "static", "pan_right"]
+    recommended_transitions: ["cut", "crossfade"]
+    recommended_keyframe_mode: i2v
+    pacing_note: 节奏稳健（3.0s - 5.5s），优先跟随乐句尾音或小节重拍切换。
+
+  pre_chorus:
+    name_zh: 预副歌 / 导歌
+    aliases: ["Pre-Chorus", "导歌", "爬坡段", "Build-up"]
+    musical_role: 夹在主歌与副歌之间的衔接过渡段；鼓点加密、乐器层层叠进、音高上行，专门制造情绪蓄力与爆发期待感。
+    mv_visual_tendency: 剪辑密度开始收紧，镜距逐步贴近主体或视角上仰；多用蓄力动作（抬头、转身、奔跑加速、光影汇聚）。
+    recommended_shot_sizes: ["medium", "medium_close", "close_up"]
+    recommended_camera_moves: ["slow_push_in", "fast_push_in", "tilt_up", "tracking_follow"]
+    recommended_transitions: ["cut", "whip_blur"]
+    recommended_keyframe_mode: fl2v
+    pacing_note: 镜长逐步缩短（1.8s - 3.8s），尾镜强对齐副歌第一拍爆发点（Drop）。
+
+  chorus:
+    name_zh: 副歌
+    aliases: ["Chorus", "B 段", "高潮段", "Drop"]
+    musical_role: 全曲能量与响度最高、配器最饱满的核心段，旋律记忆点最强，全曲通常重复出现 2–3 次。
+    mv_visual_tendency: 视觉与情绪最高潮；释放大场面、强对比光影、群像或震撼特效，强力踩中鼓点与重拍切镜。
+    recommended_shot_sizes: ["extreme_wide", "wide", "close_up", "extreme_close"]
+    recommended_camera_moves: ["fast_push_in", "orbit_around", "handheld_shake", "tracking_follow"]
+    recommended_transitions: ["cut", "flash_white", "whip_blur"]
+    recommended_keyframe_mode: fl2v
+    pacing_note: 紧凑高频踩点（1.5s - 3.5s），大幅度运动与首尾帧形态/景别跨越优先用 2 帧 FL2V。
+
+  interlude:
+    name_zh: 间奏
+    aliases: ["Interlude", "Instrumental", "器乐过渡", "Solo", "Turnaround", "过门"]
+    musical_role: 两轮唱段之间的无词纯器乐段（常见于副歌 1 与主歌 2 之间）；既可能是 10–20 秒器乐 Solo，也常见 3–5 秒的短过门（Turnaround）用来收束上一轮高潮并重新起拍。
+    mv_visual_tendency: 纯视觉蒙太奇与转场舞台；3–5 秒短过门间奏最适合放 1 个大跨度转场镜头（如航拍快速拉升或甩镜），将画面切换到第二篇章的新场景/新时间段。
+    recommended_shot_sizes: ["extreme_wide", "wide", "close_up"]
+    recommended_camera_moves: ["orbit_around", "pull_out", "pan_left", "tracking_follow"]
+    recommended_transitions: ["crossfade", "whip_blur", "cut"]
+    recommended_keyframe_mode: fl2v
+    pacing_note: 短过门通常 1 镜搞定（3.0s - 5.0s）；长间奏可拆为 2–3 镜，天然适合做空间跨度大的 FL2V 衔接。
+
+  bridge:
+    name_zh: 桥段
+    aliases: ["Bridge", "C 段", "转折段"]
+    musical_role: 多位于第二次副歌之后、终极副歌之前；旋律调性或编曲密度突然变化，打破重复感并把最终副歌推向巅峰。
+    mv_visual_tendency: 制造戏剧反转或心理/视觉对比（如骤然抽离色彩、慢动作特写、回溯记忆闪回），最后一句重新拉升冲向终极高潮。
+    recommended_shot_sizes: ["close_up", "extreme_close", "medium_close", "wide"]
+    recommended_camera_moves: ["slow_push_in", "static", "pull_out"]
+    recommended_transitions: ["crossfade", "fade_black", "flash_white"]
+    recommended_keyframe_mode: i2v
+    pacing_note: 先抑后扬（3.0s - 5.5s），结尾转回终极副歌可用闪白或甩镜强切。
+
+  outro:
+    name_zh: 尾奏
+    aliases: ["Outro", "尾声", "Ending"]
+    musical_role: 末句唱完后、仍带有明显可听器乐演奏的收束段落。注意：并非每首歌都有尾奏——部分进行曲、摇滚或强收尾歌曲在最终副歌定音后直接进入静音尾白（均能量 < 8%），这类静音尾白不属于尾奏。
+    mv_visual_tendency: 若存在真实器乐尾奏，镜头逐渐拉远或定格在余晖大远景中自然渐黑；若歌曲高潮轰鸣定音后即无声，则不在尾白处另生新镜头，而直接在有效声响结尾处定格渐黑落幕。
+    recommended_shot_sizes: ["wide", "extreme_wide", "close_up"]
+    recommended_camera_moves: ["pull_out", "static", "tilt_up"]
+    recommended_transitions: ["crossfade", "fade_black"]
+    recommended_keyframe_mode: i2v
+    pacing_note: 有真尾奏时放缓（3.5s - 6.5s）；无尾奏的纯静音尾白无需分镜，保留在末段收尾渐黑即可。
+
+typical_blueprints:
+  pop_standard:
+    name: 标准流行起承转合曲式
+    sequence: ["intro", "verse_1", "pre_chorus_1", "chorus_1", "interlude_1", "verse_2", "pre_chorus_2", "chorus_2", "bridge", "chorus_3", "outro"]
+    note: 情绪呈“低 → 爬坡 → 爆发 → 回落 → 再爬坡 → 爆发 → 反转 → 终极爆发 → 收束”波浪形。
+  march_anthem:
+    name: 进行曲 / 高燃齐唱曲式（如军歌、战歌、热血合唱）
+    sequence: ["intro", "verse_1", "chorus_1", "interlude_1", "verse_2", "chorus_2"]
+    note: 全曲整体响度较高；副歌 1 与主歌 2 之间常有 3–5 秒短过门间奏（interlude），结尾常在强齐奏定音后直接结束，未必有单独抒情尾奏（outro）。
+  strophic_binary_march:
+    name: 对称二段体循环曲式（经典进行曲 / 军歌 / 民谣两遍循环）
+    sequence: ["intro", "verse_1", "chorus_1", "verse_2", "chorus_2"]
+    note: 整首由固定句组（如 8 句）原样循环演唱两遍（A1-B1-A2-B2）。两轮切分点与角色命名必须严格对称，严禁将第二遍前半段吞进第一遍末尾；当 A/B 出现次数相同（各 2 次）时，默认按 MV 推进节奏约定每轮前半段为 verse、后半段（推向收束与高潮落点）为 chorus。
+  edm_visual_drop:
+    name: 电音 / 强节拍视觉曲式
+    sequence: ["intro", "verse_1", "pre_chorus_1", "chorus_1", "interlude_1", "pre_chorus_2", "chorus_2", "outro"]
+    note: 高度依赖 Build-up（Pre-Chorus 加速加密）接 Drop（Chorus 高频踩拍快剪与闪白/甩镜）。

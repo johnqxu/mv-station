@@ -1,0 +1,30 @@
+id: visual_impact
+name: 视觉奇观 / 纯效果震撼
+description: 适合电音、赛博、超现实或概念美学向 MV；关闭主角一致性束缚，强响应鼓点、重拍与能量爆发，高频使用变形转场。
+require_character_anchor: false
+pacing_bias: beat_driven
+section_duration_ranges:
+  intro: [2.5, 5.0]
+  verse: [2.0, 4.0]
+  pre_chorus: [1.5, 3.2]
+  chorus: [1.5, 3.0]
+  interlude: [2.0, 4.2]
+  bridge: [2.0, 4.0]
+  outro: [2.5, 5.5]
+default_video_mode_bias:
+  intro: fl2v
+  verse: fl2v
+  pre_chorus: fl2v
+  chorus: fl2v
+  interlude: fl2v
+  bridge: fl2v
+  outro: i2v
+preferred_transitions:
+  - cut
+  - flash_white
+  - whip_blur
+  - fade_black
+prompt_guidance: |
+  1. 无需保留固定人物形象，每镜聚焦强视觉张力：宏大空间、材质肌理、粒子光效、建筑或自然奇观变换。
+  2. 副歌与高能量段紧贴节拍与重拍切镜，高频安排 2 帧首尾帧（FL2V）实现物体形态、景别或空间大跨度变形衔接。
+  3. 明确写出光色对比、景深层次与镜头高速运动方向，确保 MiniMax H3 可直接具象还原。

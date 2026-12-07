@@ -1,0 +1,545 @@
+"""File-First workspace and project storage manager."""
+
+import json
+import os
+import re
+import shutil
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+import yaml
+
+from mv_studio.config import Settings
+from mv_studio.schemas import (
+    BriefConfig,
+    EvalLogEntry,
+    ModeConfig,
+    MusicSection,
+    MusicStructure,
+    ProjectConfig,
+    ProjectSummary,
+    SectionHistory,
+    SectionSnapshot,
+    StoryboardDocument,
+)
+
+VALID_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def slugify(text: str) -> str:
+    ascii_part = re.sub(r"[^a-zA-Z0-9_-]+", "-", text.strip().lower()).strip("-_")
+    if ascii_part and VALID_SLUG_RE.match(ascii_part):
+        return ascii_part[:64]
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    return f"mv-{stamp}"
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+class WorkspaceManager:
+    """Manages workspace initialization, projects, variants, modes, and knowledge assets."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.root = settings.resolved_workspace_dir
+        self.projects_dir = self.root / "projects"
+        self.library_dir = self.root / "library"
+        self.modes_dir = self.library_dir / "modes"
+        self.knowledge_dir = self.library_dir / "knowledge"
+        self.examples_dir = self.library_dir / "examples"
+        self.inspirations_dir = self.library_dir / "inspirations"
+        self.characters_dir = self.library_dir / "characters"
+        self.skills_dir = self.root / "skills"
+
+    def ensure_initialized(self) -> None:
+        """Create workspace directory tree and seed default templates if missing."""
+        for d in (
+            self.projects_dir,
+            self.library_dir,
+            self.modes_dir,
+            self.knowledge_dir,
+            self.examples_dir,
+            self.inspirations_dir,
+            self.characters_dir,
+            self.skills_dir,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+
+        tpl_dir = self.settings.templates_dir
+        if not tpl_dir.is_dir():
+            return
+
+        tpl_modes = tpl_dir / "modes"
+        if tpl_modes.is_dir():
+            for src in tpl_modes.glob("*.yaml"):
+                dst = self.modes_dir / src.name
+                if not dst.exists():
+                    shutil.copy2(src, dst)
+
+        tpl_knowledge = tpl_dir / "knowledge"
+        if tpl_knowledge.is_dir():
+            for src in tpl_knowledge.glob("*.yaml"):
+                dst = self.knowledge_dir / src.name
+                if not dst.exists():
+                    shutil.copy2(src, dst)
+
+        tpl_lex = tpl_dir / "lexicon.yaml"
+        dst_lex = self.library_dir / "lexicon.yaml"
+        if tpl_lex.is_file() and not dst_lex.exists():
+            shutil.copy2(tpl_lex, dst_lex)
+
+    def _validate_slug(self, slug: str) -> str:
+        if not VALID_SLUG_RE.match(slug):
+            raise ValueError(f"非法项目标识 '{slug}'：仅允许字母、数字、下划线与连字符。")
+        return slug
+
+    def project_dir(self, slug: str) -> Path:
+        clean = self._validate_slug(slug)
+        resolved = (self.projects_dir / clean).resolve()
+        if resolved.parent != self.projects_dir.resolve():
+            raise ValueError(f"非法项目路径：{slug}")
+        return resolved
+
+    def safe_resolve_media(self, slug: str, rel_path: str) -> Path:
+        pdir = self.project_dir(slug)
+        if not pdir.is_dir():
+            raise FileNotFoundError(f"项目不存在：{slug}")
+        cleaned = rel_path.lstrip("/")
+        target = (pdir / cleaned).resolve()
+        try:
+            target.relative_to(pdir)
+        except ValueError as exc:
+            raise PermissionError(f"禁止访问项目目录外路径：{rel_path}") from exc
+        if not target.is_file():
+            raise FileNotFoundError(f"媒体文件不存在：{rel_path}")
+        return target
+
+    # --- Modes, lexicon, prompts & examples ---
+
+    def list_modes(self) -> list[ModeConfig]:
+        self.ensure_initialized()
+        modes: list[ModeConfig] = []
+        for path in sorted(self.modes_dir.glob("*.yaml")):
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            modes.append(ModeConfig(**data))
+        return modes
+
+    def get_mode(self, mode_id: str) -> ModeConfig | None:
+        self.ensure_initialized()
+        path = self.modes_dir / f"{mode_id}.yaml"
+        if not path.is_file():
+            return None
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        return ModeConfig(**data)
+
+    def get_lexicon(self) -> dict[str, Any]:
+        self.ensure_initialized()
+        lex_path = self.library_dir / "lexicon.yaml"
+        if not lex_path.is_file():
+            return {}
+        return yaml.safe_load(lex_path.read_text(encoding="utf-8")) or {}
+
+    def get_song_structure_guide(self) -> dict[str, Any]:
+        self.ensure_initialized()
+        guide_path = self.knowledge_dir / "song_structure_mv_guide.yaml"
+        if not guide_path.is_file():
+            return {}
+        return yaml.safe_load(guide_path.read_text(encoding="utf-8")) or {}
+
+    def get_storyboard_system_prompt(self, mode_id: str | None = None) -> str:
+        """Assemble system prompt from skills override (if present) or template seed."""
+        if mode_id:
+            skill_rules = self.skills_dir / mode_id / "rules.md"
+            if skill_rules.is_file():
+                return skill_rules.read_text(encoding="utf-8")
+        tpl_prompt = self.settings.templates_dir / "prompts" / "storyboard_system.md"
+        if tpl_prompt.is_file():
+            return tpl_prompt.read_text(encoding="utf-8")
+        return "你是专业 MV 分镜师，请输出严格合法的 StoryboardDocument JSON。"
+
+    def get_section_refine_system_prompt(self) -> str:
+        """Load system prompt for Qwen4 semantic section verification from skill override or template."""
+        skill_rules = self.skills_dir / "section_refine" / "rules.md"
+        if skill_rules.is_file():
+            return skill_rules.read_text(encoding="utf-8")
+        tpl_prompt = self.settings.templates_dir / "prompts" / "section_refine_system.md"
+        if tpl_prompt.is_file():
+            return tpl_prompt.read_text(encoding="utf-8")
+        return "你是专业音乐曲式分析师与 MV 导演，请输出严格合法的 RefinedSectionsPlan JSON。"
+
+    def list_examples(self, mode_id: str | None = None, limit: int = 3) -> list[dict[str, Any]]:
+        self.ensure_initialized()
+        examples: list[dict[str, Any]] = []
+        for path in sorted(self.examples_dir.glob("*.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if mode_id and data.get("mode") and data.get("mode") != mode_id:
+                    continue
+                examples.append(data)
+                if len(examples) >= limit:
+                    break
+            except (OSError, json.JSONDecodeError):
+                continue
+        return examples
+
+    # --- Projects CRUD ---
+
+    def list_projects(self, include_archived: bool = False) -> list[ProjectSummary]:
+        self.ensure_initialized()
+        summaries: list[ProjectSummary] = []
+        for pdir in sorted(self.projects_dir.iterdir()):
+            cfg_path = pdir / "project.json"
+            if not pdir.is_dir() or not cfg_path.is_file():
+                continue
+            cfg = ProjectConfig.model_validate_json(cfg_path.read_text(encoding="utf-8"))
+            if cfg.archived and not include_archived:
+                continue
+            music = self.load_music_structure(cfg.slug)
+            active = self.load_active_storyboard(cfg.slug)
+            summaries.append(
+                ProjectSummary(
+                    slug=cfg.slug,
+                    title=cfg.title,
+                    mode=cfg.mode,
+                    created_at=cfg.created_at,
+                    updated_at=cfg.updated_at,
+                    has_analysis=music is not None,
+                    active_variant=cfg.active_variant,
+                    shot_count=len(active.shots) if active else 0,
+                    duration_s=music.duration_s if music else 0.0,
+                    bpm=music.bpm if music else None,
+                    archived=cfg.archived,
+                )
+            )
+        summaries.sort(key=lambda item: item.updated_at, reverse=True)
+        return summaries
+
+    def create_project(
+        self,
+        title: str,
+        slug: str | None = None,
+        mode: str = "story_character",
+        audio_filename: str | None = None,
+        audio_bytes: bytes | None = None,
+        audio_src_path: Path | None = None,
+        lyrics_filename: str | None = None,
+        lyrics_text: str | None = None,
+        brief: BriefConfig | None = None,
+    ) -> ProjectConfig:
+        self.ensure_initialized()
+        base_slug = self._validate_slug(slug) if slug else slugify(title)
+        candidate = base_slug
+        counter = 2
+        while (self.projects_dir / candidate).exists():
+            candidate = f"{base_slug[:58]}-{counter}"
+            counter += 1
+
+        pdir = self.project_dir(candidate)
+        for sub in ("audio", "analysis", "script/variants", "refs", "keyframes", "videos", "exports", "eval"):
+            (pdir / sub).mkdir(parents=True, exist_ok=True)
+
+        audio_rel: str | None = None
+        if audio_bytes is not None and audio_filename:
+            safe_name = Path(audio_filename).name
+            dst = pdir / "audio" / safe_name
+            dst.write_bytes(audio_bytes)
+            audio_rel = f"audio/{safe_name}"
+        elif audio_src_path is not None:
+            safe_name = audio_src_path.name
+            dst = pdir / "audio" / safe_name
+            shutil.copy2(audio_src_path, dst)
+            audio_rel = f"audio/{safe_name}"
+
+        lyrics_rel: str | None = None
+        if lyrics_text is not None and lyrics_text.strip():
+            lrc_name = Path(lyrics_filename).name if lyrics_filename else "lyrics.txt"
+            dst_lrc = pdir / "audio" / lrc_name
+            atomic_write_text(dst_lrc, lyrics_text)
+            lyrics_rel = f"audio/{lrc_name}"
+
+        now = utc_now_iso()
+        brief_obj = brief or BriefConfig()
+        cfg = ProjectConfig(
+            slug=candidate,
+            title=title.strip() or candidate,
+            mode=mode,
+            created_at=now,
+            updated_at=now,
+            audio_file=audio_rel,
+            lyrics_file=lyrics_rel,
+            aspect_ratio=brief_obj.aspect_ratio,
+        )
+        self.save_project_config(cfg)
+        self.save_brief(candidate, brief_obj)
+        return cfg
+
+    def get_project(self, slug: str) -> ProjectConfig:
+        pdir = self.project_dir(slug)
+        cfg_path = pdir / "project.json"
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"项目不存在：{slug}")
+        return ProjectConfig.model_validate_json(cfg_path.read_text(encoding="utf-8"))
+
+    def save_project_config(self, cfg: ProjectConfig) -> None:
+        pdir = self.project_dir(cfg.slug)
+        cfg.updated_at = utc_now_iso()
+        atomic_write_text(pdir / "project.json", cfg.model_dump_json(indent=2))
+
+    def update_project(
+        self,
+        slug: str,
+        archived: bool | None = None,
+        title: str | None = None,
+    ) -> ProjectConfig:
+        cfg = self.get_project(slug)
+        if archived is not None:
+            cfg.archived = archived
+        if title is not None and title.strip():
+            cfg.title = title.strip()
+        self.save_project_config(cfg)
+        return cfg
+
+    def delete_project(self, slug: str) -> None:
+        pdir = self.project_dir(slug)
+        if not pdir.exists():
+            raise FileNotFoundError(f"项目不存在：{slug}")
+        shutil.rmtree(pdir)
+
+    def load_brief(self, slug: str) -> BriefConfig:
+        pdir = self.project_dir(slug)
+        brief_path = pdir / "brief.yaml"
+        if not brief_path.is_file():
+            return BriefConfig()
+        data = yaml.safe_load(brief_path.read_text(encoding="utf-8")) or {}
+        return BriefConfig(**data)
+
+    def save_brief(self, slug: str, brief: BriefConfig) -> BriefConfig:
+        pdir = self.project_dir(slug)
+        atomic_write_text(pdir / "brief.yaml", yaml.safe_dump(brief.model_dump(), allow_unicode=True, sort_keys=False))
+        cfg_path = pdir / "project.json"
+        if cfg_path.is_file():
+            cfg = self.get_project(slug)
+            if cfg.aspect_ratio != brief.aspect_ratio:
+                cfg.aspect_ratio = brief.aspect_ratio
+                self.save_project_config(cfg)
+        return brief
+
+    def load_lyrics_text(self, slug: str) -> str | None:
+        cfg = self.get_project(slug)
+        if cfg.lyrics_file:
+            p = self.project_dir(slug) / cfg.lyrics_file
+            if p.is_file():
+                return p.read_text(encoding="utf-8")
+        return None
+
+    def save_lyrics_text(self, slug: str, text: str, filename: str = "lyrics.txt") -> str:
+        pdir = self.project_dir(slug)
+        safe_name = Path(filename).name
+        dst = pdir / "audio" / safe_name
+        atomic_write_text(dst, text)
+        rel = f"audio/{safe_name}"
+        cfg = self.get_project(slug)
+        cfg.lyrics_file = rel
+        self.save_project_config(cfg)
+        return rel
+
+    def load_music_structure(self, slug: str) -> MusicStructure | None:
+        pdir = self.project_dir(slug)
+        path = pdir / "analysis" / "music_structure.json"
+        if not path.is_file():
+            return None
+        return MusicStructure.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def save_music_structure(self, slug: str, structure: MusicStructure) -> MusicStructure:
+        pdir = self.project_dir(slug)
+        atomic_write_text(pdir / "analysis" / "music_structure.json", structure.model_dump_json(indent=2))
+        return structure
+
+    def load_section_history(self, slug: str) -> SectionHistory:
+        pdir = self.project_dir(slug)
+        path = pdir / "analysis" / "section_history.json"
+        if not path.is_file():
+            return SectionHistory()
+        return SectionHistory.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def save_section_history(self, slug: str, history: SectionHistory) -> SectionHistory:
+        pdir = self.project_dir(slug)
+        atomic_write_text(pdir / "analysis" / "section_history.json", history.model_dump_json(indent=2))
+        return history
+
+    def record_section_snapshot(
+        self,
+        slug: str,
+        sections: list[MusicSection],
+        source: str = "auto_analyze",
+        note: str = "",
+    ) -> SectionHistory:
+        history = self.load_section_history(slug)
+        existing_music = self.load_music_structure(slug)
+
+        # If this is the first tracked change on an existing project, preserve prior state as v1
+        if not history.snapshots and existing_music and existing_music.sections:
+            if [s.model_dump() for s in existing_music.sections] != [s.model_dump() for s in sections]:
+                history.snapshots.append(
+                    SectionSnapshot(
+                        version_id="v1",
+                        created_at=utc_now_iso(),
+                        source="auto_analyze",
+                        note=f"历史基准 ({len(existing_music.sections)} 段)",
+                        sections=existing_music.sections,
+                    )
+                )
+
+        max_num = max(
+            (
+                int(s.version_id[1:])
+                for s in history.snapshots
+                if s.version_id.startswith("v") and s.version_id[1:].isdigit()
+            ),
+            default=0,
+        )
+        version_id = f"v{max_num + 1}"
+        valid_source = source if source in ("auto_analyze", "llm_refine", "manual_edit") else "auto_analyze"
+        history.snapshots.append(
+            SectionSnapshot(
+                version_id=version_id,
+                created_at=utc_now_iso(),
+                source=valid_source,
+                note=note or f"共 {len(sections)} 段",
+                sections=sections,
+            )
+        )
+        if len(history.snapshots) > 20:
+            history.snapshots = history.snapshots[-20:]
+        history.active_version_id = version_id
+        return self.save_section_history(slug, history)
+
+    def rollback_sections(
+        self,
+        slug: str,
+        version_id: str | None = None,
+    ) -> tuple[MusicStructure, SectionHistory]:
+        music = self.load_music_structure(slug)
+        if music is None:
+            raise FileNotFoundError("该项目尚未完成音频解析。")
+        history = self.load_section_history(slug)
+        if not history.snapshots:
+            raise ValueError("暂无可回退的乐段历史版本。")
+
+        target: SectionSnapshot | None = None
+        if version_id:
+            for snap in history.snapshots:
+                if snap.version_id == version_id:
+                    target = snap
+                    break
+            if target is None:
+                raise FileNotFoundError(f"未找到乐段版本：{version_id}")
+        else:
+            active_idx = next(
+                (i for i, s in enumerate(history.snapshots) if s.version_id == history.active_version_id),
+                len(history.snapshots) - 1,
+            )
+            if active_idx <= 0:
+                raise ValueError("已经是最初的乐段版本，无法继续回退。")
+            target = history.snapshots[active_idx - 1]
+
+        music.sections = target.sections
+        self.save_music_structure(slug, music)
+        history.active_version_id = target.version_id
+        self.save_section_history(slug, history)
+        return music, history
+
+    # --- Storyboard variants ---
+
+    def list_variants(self, slug: str) -> list[str]:
+        pdir = self.project_dir(slug)
+        vdir = pdir / "script" / "variants"
+        if not vdir.is_dir():
+            return []
+        return sorted(p.stem for p in vdir.glob("*.json"))
+
+    def load_variant(self, slug: str, variant_id: str) -> StoryboardDocument:
+        clean_id = self._validate_slug(variant_id)
+        pdir = self.project_dir(slug)
+        path = pdir / "script" / "variants" / f"{clean_id}.json"
+        if not path.is_file():
+            raise FileNotFoundError(f"分镜版本不存在：{variant_id}")
+        return StoryboardDocument.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def next_variant_id(self, slug: str, prefix: str) -> str:
+        existing = set(self.list_variants(slug))
+        idx = 1
+        while f"{prefix}_v{idx}" in existing:
+            idx += 1
+        return f"{prefix}_v{idx}"
+
+    def save_variant(self, slug: str, doc: StoryboardDocument, activate: bool = False) -> StoryboardDocument:
+        clean_id = self._validate_slug(doc.variant_id)
+        doc.variant_id = clean_id
+        pdir = self.project_dir(slug)
+        vpath = pdir / "script" / "variants" / f"{clean_id}.json"
+        payload = doc.model_dump_json(indent=2)
+        atomic_write_text(vpath, payload)
+        if activate:
+            atomic_write_text(pdir / "script" / "active.json", payload)
+            cfg = self.get_project(slug)
+            cfg.active_variant = clean_id
+            self.save_project_config(cfg)
+        return doc
+
+    def switch_active_variant(self, slug: str, variant_id: str) -> StoryboardDocument:
+        doc = self.load_variant(slug, variant_id)
+        pdir = self.project_dir(slug)
+        atomic_write_text(pdir / "script" / "active.json", doc.model_dump_json(indent=2))
+        cfg = self.get_project(slug)
+        cfg.active_variant = doc.variant_id
+        self.save_project_config(cfg)
+        return doc
+
+    def load_active_storyboard(self, slug: str) -> StoryboardDocument | None:
+        pdir = self.project_dir(slug)
+        active_path = pdir / "script" / "active.json"
+        if active_path.is_file():
+            return StoryboardDocument.model_validate_json(active_path.read_text(encoding="utf-8"))
+        variants = self.list_variants(slug)
+        if variants:
+            return self.switch_active_variant(slug, variants[0])
+        return None
+
+    # --- Evaluation logs ---
+
+    def append_eval_log(self, slug: str, entry: EvalLogEntry) -> EvalLogEntry:
+        pdir = self.project_dir(slug)
+        log_path = pdir / "eval" / "diff_log.jsonl"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(entry.model_dump_json() + "\n")
+        return entry
+
+    def list_eval_logs(self, slug: str) -> list[EvalLogEntry]:
+        pdir = self.project_dir(slug)
+        log_path = pdir / "eval" / "diff_log.jsonl"
+        if not log_path.is_file():
+            return []
+        entries: list[EvalLogEntry] = []
+        for line in log_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                entries.append(EvalLogEntry.model_validate_json(line))
+        entries.reverse()
+        return entries

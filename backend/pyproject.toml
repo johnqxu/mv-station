@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mv-studio"
+version = "0.1.0"
+description = "MV 导演台 - Local-First progressive MV production studio backend & CLI"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115.0",
+  "uvicorn[standard]>=0.32.0",
+  "pydantic>=2.9.0",
+  "pydantic-settings>=2.6.0",
+  "typer>=0.12.0",
+  "rich>=13.9.0",
+  "pyyaml>=6.0.2",
+  "httpx>=0.27.0",
+  "watchfiles>=0.24.0",
+  "python-multipart>=0.0.12",
+  "librosa>=0.10.2",
+  "soundfile>=0.12.1",
+  "numpy>=1.26.0",
+  "scipy>=1.13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+mvstudio = "mv_studio.cli.main:app"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mv_studio*"]

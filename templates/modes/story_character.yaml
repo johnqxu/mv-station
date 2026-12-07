@@ -1,0 +1,29 @@
+id: story_character
+name: 人物主题 / 剧情叙事
+description: 适合有人物主线、情绪起承转合的剧情向 MV；强开启主角外观与核心场景一致性，镜头偏向叙事连贯。
+require_character_anchor: true
+pacing_bias: narrative
+section_duration_ranges:
+  intro: [3.0, 6.0]
+  verse: [3.0, 5.5]
+  pre_chorus: [2.5, 4.5]
+  chorus: [2.0, 4.0]
+  interlude: [2.5, 5.0]
+  bridge: [3.0, 5.5]
+  outro: [3.5, 6.5]
+default_video_mode_bias:
+  intro: fl2v
+  verse: i2v
+  pre_chorus: fl2v
+  chorus: fl2v
+  interlude: fl2v
+  bridge: i2v
+  outro: i2v
+preferred_transitions:
+  - cut
+  - crossfade
+  - fade_black
+prompt_guidance: |
+  1. 严格围绕主角建立情绪与动作连贯性，同一乐段内服装、发型、核心道具与环境氛围保持一致。
+  2. 多使用全景建立空间关系、中景与近景交代人物动作与眼神情绪，关键转折使用两帧 FL2V 过渡。
+  3. 禁止空洞心理形容词，必须写清谁在什么光影与场景中做什么动作。

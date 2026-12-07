@@ -1,0 +1,307 @@
+"""Project lifecycle, brief editing, audio analysis, and safe media serving endpoints."""
+
+import json
+from typing import Any
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from mv_studio.api.deps import get_llm_provider, get_workspace
+from mv_studio.core.audio_analyzer import MOOD_BY_ROLE, analyze_audio
+from mv_studio.core.workspace import WorkspaceManager
+from mv_studio.providers.base import LLMProvider
+from mv_studio.providers.section_refiner import refine_sections_with_llm
+from mv_studio.schemas import BriefConfig, MusicSection
+
+router = APIRouter(prefix="/api/projects", tags=["projects"])
+
+
+class ProjectPatchPayload(BaseModel):
+    archived: bool | None = None
+    title: str | None = None
+
+
+class UpdateSectionsPayload(BaseModel):
+    sections: list[MusicSection]
+
+
+class RollbackSectionsPayload(BaseModel):
+    version_id: str | None = None
+
+
+class RefineSectionsPayload(BaseModel):
+    model: str | None = None
+
+
+@router.get("")
+async def list_projects(
+    include_archived: bool = Query(default=False),
+    workspace: WorkspaceManager = Depends(get_workspace),
+):
+    return workspace.list_projects(include_archived=include_archived)
+
+
+@router.post("")
+async def create_project(
+    title: str = Form(...),
+    slug: str | None = Form(None),
+    mode: str = Form("story_character"),
+    brief_json: str | None = Form(None),
+    lyrics_text: str | None = Form(None),
+    audio: UploadFile = File(...),
+    lyrics_file: UploadFile | None = File(None),
+    workspace: WorkspaceManager = Depends(get_workspace),
+):
+    audio_bytes = await audio.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="上传的音频文件为空。")
+
+    final_lyrics_text = lyrics_text
+    final_lyrics_name = None
+    if lyrics_file is not None and lyrics_file.filename:
+        raw_lrc = await lyrics_file.read()
+        final_lyrics_text = raw_lrc.decode("utf-8", errors="replace")
+        final_lyrics_name = lyrics_file.filename
+
+    brief = BriefConfig()
+    if brief_json:
+        try:
+            brief = BriefConfig.model_validate(json.loads(brief_json))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"brief_json 格式有误：{exc}") from exc
+
+    try:
+        cfg = workspace.create_project(
+            title=title,
+            slug=slug or None,
+            mode=mode,
+            audio_filename=audio.filename or "song.mp3",
+            audio_bytes=audio_bytes,
+            lyrics_filename=final_lyrics_name,
+            lyrics_text=final_lyrics_text,
+            brief=brief,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "project": cfg,
+        "brief": workspace.load_brief(cfg.slug),
+    }
+
+
+@router.get("/{slug}")
+async def get_project(slug: str, workspace: WorkspaceManager = Depends(get_workspace)) -> dict[str, Any]:
+    try:
+        cfg = workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return {
+        "project": cfg,
+        "brief": workspace.load_brief(slug),
+        "music": workspace.load_music_structure(slug),
+        "section_history": workspace.load_section_history(slug),
+        "variants": workspace.list_variants(slug),
+        "lyrics_text": workspace.load_lyrics_text(slug) or "",
+    }
+
+
+@router.patch("/{slug}")
+async def patch_project(
+    slug: str,
+    payload: ProjectPatchPayload,
+    workspace: WorkspaceManager = Depends(get_workspace),
+):
+    try:
+        updated = workspace.update_project(slug, archived=payload.archived, title=payload.title)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"project": updated}
+
+
+@router.delete("/{slug}")
+async def delete_project(slug: str, workspace: WorkspaceManager = Depends(get_workspace)) -> dict[str, str]:
+    try:
+        workspace.delete_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"status": "deleted", "slug": slug}
+
+
+@router.put("/{slug}/brief")
+async def update_brief(
+    slug: str,
+    brief: BriefConfig,
+    workspace: WorkspaceManager = Depends(get_workspace),
+):
+    try:
+        workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    saved = workspace.save_brief(slug, brief)
+    return {"brief": saved, "project": workspace.get_project(slug)}
+
+
+@router.post("/{slug}/analyze")
+async def analyze_project_audio(
+    slug: str,
+    lyrics_text: str | None = Form(None),
+    workspace: WorkspaceManager = Depends(get_workspace),
+):
+    try:
+        cfg = workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if not cfg.audio_file:
+        raise HTTPException(status_code=400, detail="该项目尚未上传音频文件。")
+
+    audio_path = workspace.project_dir(slug) / cfg.audio_file
+    if not audio_path.is_file():
+        raise HTTPException(status_code=404, detail="音频文件缺失。")
+
+    if lyrics_text is not None:
+        workspace.save_lyrics_text(slug, lyrics_text)
+
+    effective_lyrics = lyrics_text if lyrics_text is not None else workspace.load_lyrics_text(slug)
+    structure = analyze_audio(audio_path, cfg.audio_file, lyrics_text=effective_lyrics)
+    workspace.record_section_snapshot(
+        slug,
+        structure.sections,
+        source="auto_analyze",
+        note=f"自动识别 ({len(structure.sections)} 段)",
+    )
+    workspace.save_music_structure(slug, structure)
+    return structure
+
+
+@router.put("/{slug}/sections")
+async def update_sections(
+    slug: str,
+    payload: UpdateSectionsPayload,
+    workspace: WorkspaceManager = Depends(get_workspace),
+):
+    try:
+        workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    structure = workspace.load_music_structure(slug)
+    if structure is None:
+        raise HTTPException(status_code=404, detail="该项目尚未完成音频解析。")
+    if not payload.sections:
+        raise HTTPException(status_code=400, detail="至少需要保留 1 个乐段。")
+
+    ordered = sorted(payload.sections, key=lambda s: s.start_s)
+    normalized: list[MusicSection] = []
+    for idx, sec in enumerate(ordered):
+        if sec.end_s <= sec.start_s:
+            raise HTTPException(status_code=400, detail=f"乐段 {sec.label} 的结束时间必须大于开始时间。")
+        pts = [pt.rms for pt in structure.energy_curve if sec.start_s <= pt.t <= sec.end_s]
+        avg_e = round(sum(pts) / len(pts), 3) if pts else round(sec.avg_energy, 3)
+        peak_e = round(max(pts), 3) if pts else round(sec.peak_energy, 3)
+
+        base_role = "verse"
+        for candidate in ("pre_chorus", "chorus", "verse", "interlude", "intro", "bridge", "outro"):
+            if sec.label.startswith(candidate):
+                base_role = candidate
+                break
+
+        normalized.append(
+            MusicSection(
+                id=f"sec_{idx + 1}",
+                label=sec.label,
+                start_s=round(sec.start_s, 3),
+                end_s=round(sec.end_s, 3),
+                avg_energy=avg_e,
+                peak_energy=peak_e,
+                mood=sec.mood or MOOD_BY_ROLE.get(base_role, "balanced"),
+            )
+        )
+
+    structure.sections = normalized
+    workspace.record_section_snapshot(
+        slug,
+        normalized,
+        source="manual_edit",
+        note=f"手动编辑 ({len(normalized)} 段)",
+    )
+    workspace.save_music_structure(slug, structure)
+    return structure
+
+
+@router.get("/{slug}/sections/history")
+async def get_section_history(slug: str, workspace: WorkspaceManager = Depends(get_workspace)):
+    try:
+        workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return workspace.load_section_history(slug)
+
+
+@router.post("/{slug}/sections/rollback")
+async def rollback_project_sections(
+    slug: str,
+    payload: RollbackSectionsPayload | None = None,
+    workspace: WorkspaceManager = Depends(get_workspace),
+):
+    req = payload or RollbackSectionsPayload()
+    try:
+        workspace.get_project(slug)
+        structure, history = workspace.rollback_sections(slug, version_id=req.version_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"music": structure, "section_history": history}
+
+
+@router.post("/{slug}/sections/refine")
+async def refine_project_sections(
+    slug: str,
+    payload: RefineSectionsPayload | None = None,
+    workspace: WorkspaceManager = Depends(get_workspace),
+    llm: LLMProvider = Depends(get_llm_provider),
+):
+    req = payload or RefineSectionsPayload()
+    try:
+        workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    try:
+        structure, history, summary, reasons, used_model = await refine_sections_with_llm(
+            workspace=workspace,
+            llm=llm,
+            slug=slug,
+            model=req.model,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"调用本地千问校正乐段失败：{exc}") from exc
+
+    return {
+        "music": structure,
+        "section_history": history,
+        "summary": summary,
+        "reasons": reasons,
+        "model": used_model,
+    }
+
+
+@router.get("/{slug}/media/{rel_path:path}")
+async def serve_project_media(
+    slug: str,
+    rel_path: str,
+    workspace: WorkspaceManager = Depends(get_workspace),
+):
+    try:
+        target = workspace.safe_resolve_media(slug, rel_path)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return FileResponse(target)

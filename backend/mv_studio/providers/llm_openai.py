@@ -1,0 +1,135 @@
+"""OpenAI-compatible LLM/VLM provider targeting local omlx/Qwen4 or MTPLX endpoints."""
+
+import base64
+import json
+import mimetypes
+import re
+from pathlib import Path
+from typing import Any, TypeVar
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+T = TypeVar("T", bound=BaseModel)
+
+THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE | re.MULTILINE)
+
+
+def _strip_reasoning_and_fences(raw: str) -> str:
+    cleaned = THINK_BLOCK_RE.sub("", raw).strip()
+    if cleaned.startswith("```"):
+        cleaned = FENCE_RE.sub("", cleaned).strip()
+    # Extract outermost JSON object if extra prose wraps it
+    first_brace = cleaned.find("{")
+    last_brace = cleaned.rfind("}")
+    if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
+        cleaned = cleaned[first_brace : last_brace + 1]
+    return cleaned
+
+
+def _encode_image_data_url(path_str: str) -> str:
+    p = Path(path_str)
+    mime, _ = mimetypes.guess_type(p.name)
+    mime = mime or "image/png"
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+class OpenAICompatibleLLMProvider:
+    """Async client for local OpenAI-compatible Chat Completions (supports VLM image inputs)."""
+
+    def __init__(
+        self,
+        base_url: str,
+        default_model: str,
+        api_key: str = "local",
+        timeout_s: float = 180.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.default_model = default_model
+        self.api_key = api_key
+        self.timeout_s = timeout_s
+
+    async def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        schema: type[T],
+        images: list[str] | None = None,
+        model: str | None = None,
+        temperature: float | None = None,
+        seed: int | None = None,
+        enable_thinking: bool = False,
+        reasoning_effort: str | None = None,
+    ) -> T:
+        target_model = model or self.default_model
+        if images:
+            user_content: Any = [{"type": "text", "text": user_prompt}]
+            for img_path in images:
+                user_content.append(
+                    {"type": "image_url", "image_url": {"url": _encode_image_data_url(img_path)}}
+                )
+        else:
+            user_content = user_prompt
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+
+        last_err: Exception | None = None
+        async with httpx.AsyncClient(timeout=self.timeout_s) as client:
+            for attempt in range(2):
+                effective_temp = (0.35 if attempt == 0 else 0.15) if temperature is None else temperature
+                payload: dict[str, Any] = {
+                    "model": target_model,
+                    "messages": messages,
+                    "temperature": effective_temp,
+                    "max_tokens": 8192,
+                }
+                if seed is not None:
+                    payload["seed"] = seed
+                if enable_thinking:
+                    payload["chat_template_kwargs"] = {"enable_thinking": True}
+                effective_effort = "low" if (attempt > 0 and reasoning_effort) else reasoning_effort
+                if effective_effort:
+                    payload["reasoning_effort"] = effective_effort
+
+                resp = await client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    json=payload,
+                )
+                resp.raise_for_status()
+                body = resp.json()
+                msg = body["choices"][0]["message"]
+                raw_text = (msg.get("content") or "").strip()
+                if not raw_text and msg.get("reasoning_content"):
+                    last_err = ValueError("模型思考内容过长且未返回有效正文 JSON")
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "请简短收敛思考并直接输出纯 JSON 对象，不要留空内容。",
+                        }
+                    )
+                    continue
+
+                cleaned = _strip_reasoning_and_fences(raw_text)
+                try:
+                    data = json.loads(cleaned)
+                    return schema.model_validate(data)
+                except (json.JSONDecodeError, ValidationError) as err:
+                    last_err = err
+                    messages.append({"role": "assistant", "content": raw_text})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "上一次输出的 JSON 格式或字段校验失败，请仅输出修正后的纯 JSON 对象，"
+                                f"不要任何额外说明。错误信息：{err}"
+                            ),
+                        }
+                    )
+
+        raise ValueError(f"模型未能输出符合 {schema.__name__} 结构的合法 JSON：{last_err}")
