@@ -10,8 +10,9 @@ from mv_studio.api.deps import get_llm_provider, get_workspace
 from mv_studio.core.audio_analyzer import MOOD_BY_ROLE, analyze_audio
 from mv_studio.core.workspace import WorkspaceManager
 from mv_studio.providers.base import LLMProvider
+from mv_studio.providers.brief_cocreator import cocreate_brief_turn
 from mv_studio.providers.section_refiner import refine_sections_with_llm
-from mv_studio.schemas import BriefConfig, MusicSection
+from mv_studio.schemas import BriefCoCreateSession, BriefConfig, MusicSection
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -30,6 +31,12 @@ class RollbackSectionsPayload(BaseModel):
 
 
 class RefineSectionsPayload(BaseModel):
+    model: str | None = None
+
+
+class BriefCoCreatePayload(BaseModel):
+    message: str
+    current_brief: BriefConfig | None = None
     model: str | None = None
 
 
@@ -63,10 +70,15 @@ async def create_project(
         final_lyrics_text = raw_lrc.decode("utf-8", errors="replace")
         final_lyrics_name = lyrics_file.filename
 
-    brief = BriefConfig()
+    brief: BriefConfig | None = None
     if brief_json:
         try:
-            brief = BriefConfig.model_validate(json.loads(brief_json))
+            brief_data = json.loads(brief_json)
+            if isinstance(brief_data, dict) and "no_protagonist" not in brief_data:
+                mode_cfg = workspace.get_mode(mode)
+                if mode_cfg and not mode_cfg.require_character_anchor:
+                    brief_data["no_protagonist"] = True
+            brief = BriefConfig.model_validate(brief_data)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"brief_json 格式有误：{exc}") from exc
 
@@ -141,6 +153,65 @@ async def update_brief(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     saved = workspace.save_brief(slug, brief)
     return {"brief": saved, "project": workspace.get_project(slug)}
+
+
+@router.get("/{slug}/brief/cocreate")
+async def get_brief_cocreate_session(
+    slug: str,
+    workspace: WorkspaceManager = Depends(get_workspace),
+) -> BriefCoCreateSession:
+    try:
+        workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return workspace.load_brief_cocreate(slug)
+
+
+@router.post("/{slug}/brief/cocreate")
+async def cocreate_project_brief(
+    slug: str,
+    payload: BriefCoCreatePayload,
+    workspace: WorkspaceManager = Depends(get_workspace),
+    llm: LLMProvider = Depends(get_llm_provider),
+):
+    try:
+        workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    try:
+        session, reply_msg, merged_brief, used_model = await cocreate_brief_turn(
+            workspace=workspace,
+            llm=llm,
+            slug=slug,
+            user_message=payload.message,
+            current_brief=payload.current_brief,
+            model=payload.model,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"调用本地千问共创简报失败：{exc}") from exc
+
+    return {
+        "session": session,
+        "reply": reply_msg,
+        "draft_brief": merged_brief,
+        "updated_fields": reply_msg.updated_fields,
+        "model": used_model,
+    }
+
+
+@router.delete("/{slug}/brief/cocreate")
+async def clear_brief_cocreate_session(
+    slug: str,
+    workspace: WorkspaceManager = Depends(get_workspace),
+) -> BriefCoCreateSession:
+    try:
+        workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return workspace.clear_brief_cocreate(slug)
 
 
 @router.post("/{slug}/analyze")
@@ -255,6 +326,34 @@ async def rollback_project_sections(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"music": structure, "section_history": history}
+
+
+@router.delete("/{slug}/sections/history/{version_id}")
+async def delete_section_history_item(
+    slug: str,
+    version_id: str,
+    workspace: WorkspaceManager = Depends(get_workspace),
+):
+    try:
+        workspace.get_project(slug)
+        structure, history = workspace.delete_section_snapshot(slug, version_id)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"music": structure, "section_history": history}
+
+
+@router.delete("/{slug}/sections/history")
+async def clear_section_history(
+    slug: str,
+    keep_active: bool = Query(default=True),
+    workspace: WorkspaceManager = Depends(get_workspace),
+):
+    try:
+        workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    history = workspace.prune_section_history(slug, keep_active=keep_active)
+    return {"section_history": history}
 
 
 @router.post("/{slug}/sections/refine")

@@ -1,27 +1,35 @@
 import { useEffect, useState } from 'react'
-import { Save } from 'lucide-react'
-import type { ResolvedShot, Shot, TransitionType } from '../types/studio'
+import { ArrowRight, CheckCircle2, Save } from 'lucide-react'
+import type { PipelineStep, ResolvedShot, Shot, TransitionType } from '../types/studio'
 import {
   CAMERA_MOVE_LABELS,
   MEDIA_LEVEL_META,
   SHOT_SIZE_LABELS,
   TRANSITION_LABELS,
+  formatVideoStrategyBadge,
+  formatVideoStrategyTooltip,
 } from '../utils/labels'
 
 interface BatchTableViewProps {
   shots: ResolvedShot[]
   selectedShotId: string | null
+  storyboardApproved: boolean
   busyAction: string | null
   onSelectShot: (shot: ResolvedShot) => void
   onSaveShots: (shots: Shot[], saveAsNew?: boolean) => Promise<void>
+  onApproveStoryboard: (approved: boolean, advanceToStep3?: boolean) => Promise<void>
+  onGoToStep: (step: PipelineStep) => void
 }
 
 export function BatchTableView({
   shots,
   selectedShotId,
+  storyboardApproved,
   busyAction,
   onSelectShot,
   onSaveShots,
+  onApproveStoryboard,
+  onGoToStep,
 }: BatchTableViewProps) {
   const [rows, setRows] = useState<ResolvedShot[]>(shots)
 
@@ -45,20 +53,54 @@ export function BatchTableView({
 
   return (
     <div className="flex h-full flex-col bg-canvas p-4">
-      <div className="mb-3 flex items-center justify-between">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-sm font-semibold text-ink">批量分镜工作表（{rows.length} 镜）</h2>
           <p className="text-xs text-muted">快速通览与批量修改整首歌的画面文案、景别、运镜与转场</p>
         </div>
-        <button
-          type="button"
-          disabled={busyAction !== null}
-          onClick={handleSaveAll}
-          className="flex items-center gap-1.5 rounded bg-amber-cinema px-3 py-1.5 text-xs font-semibold text-canvas hover:brightness-110 disabled:opacity-45"
-        >
-          <Save className="h-3.5 w-3.5" />
-          保存全部分镜修改
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={busyAction !== null}
+            onClick={handleSaveAll}
+            className="flex items-center gap-1.5 rounded border border-hairline bg-elevated px-3 py-1.5 text-xs font-medium text-ink hover:border-amber-cinema/60 disabled:opacity-45"
+          >
+            <Save className="h-3.5 w-3.5" />
+            保存全部分镜修改
+          </button>
+
+          {storyboardApproved ? (
+            <>
+              <span className="flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-300">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                文字分镜已定稿
+              </span>
+              <button
+                type="button"
+                onClick={() => onGoToStep(3)}
+                className="flex items-center gap-1 rounded bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-canvas hover:brightness-110"
+              >
+                进入第 3 步：关键帧
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </>
+          ) : (
+            rows.length > 0 && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={async () => {
+                  await handleSaveAll()
+                  await onApproveStoryboard(true, true)
+                }}
+                className="flex items-center gap-1.5 rounded bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-canvas hover:brightness-110 disabled:opacity-45"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                {busyAction === 'approve_storyboard' ? '定稿中...' : '确认文字分镜，进入关键帧'}
+              </button>
+            )
+          )}
+        </div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto rounded border border-hairline bg-console">
@@ -73,7 +115,7 @@ export function BatchTableView({
               <th className="px-3 py-2">景别</th>
               <th className="px-3 py-2">运镜</th>
               <th className="px-3 py-2">出镜转场</th>
-              <th className="px-3 py-2">关键帧</th>
+              <th className="px-3 py-2">生成方式</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-hairline">
@@ -153,8 +195,17 @@ export function BatchTableView({
                       ))}
                     </select>
                   </td>
-                  <td className="mono-num whitespace-nowrap px-3 py-2 text-muted">
-                    {row.keyframe_strategy.count}帧 · {row.keyframe_strategy.video_mode.toUpperCase()}
+                  <td
+                    title={formatVideoStrategyTooltip(
+                      row.keyframe_strategy.count,
+                      row.keyframe_strategy.video_mode,
+                    )}
+                    className="cursor-help whitespace-nowrap px-3 py-2 text-muted"
+                  >
+                    {formatVideoStrategyBadge(
+                      row.keyframe_strategy.count,
+                      row.keyframe_strategy.video_mode,
+                    )}
                   </td>
                 </tr>
               )

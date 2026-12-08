@@ -156,7 +156,7 @@ export function VariantDiffModal({
                       </td>
                     </tr>
                     <tr>
-                      <td className="px-3 py-2 text-muted">FL2V 双帧占比</td>
+                      <td className="px-3 py-2 text-muted">首尾帧过渡占比</td>
                       <td className="mono-num px-3 py-2 text-right text-ink">
                         {(diff.metrics_a.fl2v_ratio * 100).toFixed(0)}%
                       </td>

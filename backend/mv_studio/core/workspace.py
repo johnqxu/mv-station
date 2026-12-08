@@ -12,6 +12,7 @@ import yaml
 
 from mv_studio.config import Settings
 from mv_studio.schemas import (
+    BriefCoCreateSession,
     BriefConfig,
     EvalLogEntry,
     ModeConfig,
@@ -19,9 +20,11 @@ from mv_studio.schemas import (
     MusicStructure,
     ProjectConfig,
     ProjectSummary,
+    PromptCoCreateSession,
     SectionHistory,
     SectionSnapshot,
     StoryboardDocument,
+    VideoPromptCoCreateSession,
 )
 
 VALID_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
@@ -183,6 +186,56 @@ class WorkspaceManager:
             return tpl_prompt.read_text(encoding="utf-8")
         return "你是专业音乐曲式分析师与 MV 导演，请输出严格合法的 RefinedSectionsPlan JSON。"
 
+    def get_brief_cocreate_system_prompt(self) -> str:
+        """Load system prompt for interactive brief co-creation from skill override or template."""
+        skill_rules = self.skills_dir / "brief_cocreate" / "rules.md"
+        if skill_rules.is_file():
+            return skill_rules.read_text(encoding="utf-8")
+        tpl_prompt = self.settings.templates_dir / "prompts" / "brief_cocreate_system.md"
+        if tpl_prompt.is_file():
+            return tpl_prompt.read_text(encoding="utf-8")
+        return "你是资深 MV 创意导演，请与用户协作输出合法的 BriefCoCreateLLMOutput JSON。"
+
+    def get_keyframe_recommend_system_prompt(self) -> str:
+        """Load system prompt for per-shot keyframe recommendation."""
+        skill_rules = self.skills_dir / "keyframe_recommend" / "rules.md"
+        if skill_rules.is_file():
+            return skill_rules.read_text(encoding="utf-8")
+        tpl_prompt = self.settings.templates_dir / "prompts" / "keyframe_recommend_system.md"
+        if tpl_prompt.is_file():
+            return tpl_prompt.read_text(encoding="utf-8")
+        return "你是专业 MV 摄影指导与关键帧规划师，请输出严格合法的 KeyframeRecommendationOutput JSON。"
+
+    def get_keyframe_prompt_system_prompt(self) -> str:
+        """Load system prompt for generating text-to-image prompts from keyframe descriptions."""
+        skill_rules = self.skills_dir / "keyframe_prompt" / "rules.md"
+        if skill_rules.is_file():
+            return skill_rules.read_text(encoding="utf-8")
+        tpl_prompt = self.settings.templates_dir / "prompts" / "keyframe_prompt_system.md"
+        if tpl_prompt.is_file():
+            return tpl_prompt.read_text(encoding="utf-8")
+        return "你是 AI 电影摄影指导与生图提示词专家，请输出严格合法的 GeneratedImagePromptOutput JSON。"
+
+    def get_keyframe_prompt_cocreate_system_prompt(self) -> str:
+        """Load system prompt for interactive keyframe image-prompt co-creation."""
+        skill_rules = self.skills_dir / "keyframe_prompt_cocreate" / "rules.md"
+        if skill_rules.is_file():
+            return skill_rules.read_text(encoding="utf-8")
+        tpl_prompt = self.settings.templates_dir / "prompts" / "keyframe_prompt_cocreate_system.md"
+        if tpl_prompt.is_file():
+            return tpl_prompt.read_text(encoding="utf-8")
+        return "你是电影视觉提示词专家，请与导演协作优化生图提示词并输出 PromptCoCreateLLMOutput JSON。"
+
+    def get_video_prompt_cocreate_system_prompt(self) -> str:
+        """Load system prompt for Step 4 interactive video motion-prompt co-creation."""
+        skill_rules = self.skills_dir / "video_prompt_cocreate" / "rules.md"
+        if skill_rules.is_file():
+            return skill_rules.read_text(encoding="utf-8")
+        tpl_prompt = self.settings.templates_dir / "prompts" / "video_prompt_cocreate_system.md"
+        if tpl_prompt.is_file():
+            return tpl_prompt.read_text(encoding="utf-8")
+        return "你是 AI 动态电影摄影指导，请与导演协作优化运镜提示词并输出 VideoPromptCoCreateLLMOutput JSON。"
+
     def list_examples(self, mode_id: str | None = None, limit: int = 3) -> list[dict[str, Any]]:
         self.ensure_initialized()
         examples: list[dict[str, Any]] = []
@@ -274,7 +327,9 @@ class WorkspaceManager:
             lyrics_rel = f"audio/{lrc_name}"
 
         now = utc_now_iso()
-        brief_obj = brief or BriefConfig()
+        mode_cfg = self.get_mode(mode)
+        default_no_protagonist = bool(mode_cfg and not mode_cfg.require_character_anchor)
+        brief_obj = brief or BriefConfig(no_protagonist=default_no_protagonist)
         cfg = ProjectConfig(
             slug=candidate,
             title=title.strip() or candidate,
@@ -324,9 +379,15 @@ class WorkspaceManager:
     def load_brief(self, slug: str) -> BriefConfig:
         pdir = self.project_dir(slug)
         brief_path = pdir / "brief.yaml"
-        if not brief_path.is_file():
-            return BriefConfig()
-        data = yaml.safe_load(brief_path.read_text(encoding="utf-8")) or {}
+        data = yaml.safe_load(brief_path.read_text(encoding="utf-8")) if brief_path.is_file() else {}
+        data = data or {}
+        if "no_protagonist" not in data:
+            cfg_path = pdir / "project.json"
+            if cfg_path.is_file():
+                cfg = ProjectConfig.model_validate_json(cfg_path.read_text(encoding="utf-8"))
+                mode_cfg = self.get_mode(cfg.mode)
+                if mode_cfg and not mode_cfg.require_character_anchor:
+                    data["no_protagonist"] = True
         return BriefConfig(**data)
 
     def save_brief(self, slug: str, brief: BriefConfig) -> BriefConfig:
@@ -339,6 +400,81 @@ class WorkspaceManager:
                 cfg.aspect_ratio = brief.aspect_ratio
                 self.save_project_config(cfg)
         return brief
+
+    def load_brief_cocreate(self, slug: str) -> BriefCoCreateSession:
+        pdir = self.project_dir(slug)
+        path = pdir / "brief_cocreate_history.json"
+        if not path.is_file():
+            return BriefCoCreateSession()
+        return BriefCoCreateSession.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def save_brief_cocreate(self, slug: str, session: BriefCoCreateSession) -> BriefCoCreateSession:
+        pdir = self.project_dir(slug)
+        atomic_write_text(pdir / "brief_cocreate_history.json", session.model_dump_json(indent=2))
+        return session
+
+    def clear_brief_cocreate(self, slug: str) -> BriefCoCreateSession:
+        pdir = self.project_dir(slug)
+        path = pdir / "brief_cocreate_history.json"
+        if path.is_file():
+            path.unlink()
+        return BriefCoCreateSession()
+
+    def load_keyframe_prompt_chat(self, slug: str, kf_id: str) -> PromptCoCreateSession:
+        clean_id = self._validate_slug(kf_id)
+        pdir = self.project_dir(slug)
+        path = pdir / "keyframes" / "prompt_chats" / f"{clean_id}.json"
+        if not path.is_file():
+            return PromptCoCreateSession(keyframe_id=clean_id)
+        return PromptCoCreateSession.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def save_keyframe_prompt_chat(
+        self,
+        slug: str,
+        kf_id: str,
+        session: PromptCoCreateSession,
+    ) -> PromptCoCreateSession:
+        clean_id = self._validate_slug(kf_id)
+        pdir = self.project_dir(slug)
+        path = pdir / "keyframes" / "prompt_chats" / f"{clean_id}.json"
+        atomic_write_text(path, session.model_dump_json(indent=2))
+        return session
+
+    def clear_keyframe_prompt_chat(self, slug: str, kf_id: str) -> PromptCoCreateSession:
+        clean_id = self._validate_slug(kf_id)
+        pdir = self.project_dir(slug)
+        path = pdir / "keyframes" / "prompt_chats" / f"{clean_id}.json"
+        if path.is_file():
+            path.unlink()
+        return PromptCoCreateSession(keyframe_id=clean_id)
+
+    def load_video_prompt_chat(self, slug: str, shot_id: str) -> VideoPromptCoCreateSession:
+        clean_id = self._validate_slug(shot_id)
+        pdir = self.project_dir(slug)
+        path = pdir / "videos" / "prompt_chats" / f"{clean_id}.json"
+        if not path.is_file():
+            return VideoPromptCoCreateSession(shot_id=clean_id)
+        return VideoPromptCoCreateSession.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def save_video_prompt_chat(
+        self,
+        slug: str,
+        shot_id: str,
+        session: VideoPromptCoCreateSession,
+    ) -> VideoPromptCoCreateSession:
+        clean_id = self._validate_slug(shot_id)
+        pdir = self.project_dir(slug)
+        path = pdir / "videos" / "prompt_chats" / f"{clean_id}.json"
+        atomic_write_text(path, session.model_dump_json(indent=2))
+        return session
+
+    def clear_video_prompt_chat(self, slug: str, shot_id: str) -> VideoPromptCoCreateSession:
+        clean_id = self._validate_slug(shot_id)
+        pdir = self.project_dir(slug)
+        path = pdir / "videos" / "prompt_chats" / f"{clean_id}.json"
+        if path.is_file():
+            path.unlink()
+        return VideoPromptCoCreateSession(shot_id=clean_id)
 
     def load_lyrics_text(self, slug: str) -> str | None:
         cfg = self.get_project(slug)
@@ -464,6 +600,64 @@ class WorkspaceManager:
         history.active_version_id = target.version_id
         self.save_section_history(slug, history)
         return music, history
+
+    def delete_section_snapshot(
+        self,
+        slug: str,
+        version_id: str,
+    ) -> tuple[MusicStructure | None, SectionHistory]:
+        """Delete a section history snapshot; safely fall back if deleting active version."""
+        history = self.load_section_history(slug)
+        music = self.load_music_structure(slug)
+
+        removed_idx = next(
+            (i for i, snap in enumerate(history.snapshots) if snap.version_id == version_id),
+            None,
+        )
+        if removed_idx is None:
+            raise FileNotFoundError(f"未找到乐段历史版本：{version_id}")
+
+        history.snapshots.pop(removed_idx)
+
+        if history.active_version_id == version_id:
+            if history.snapshots:
+                fallback_idx = max(0, removed_idx - 1)
+                fallback = history.snapshots[fallback_idx]
+                history.active_version_id = fallback.version_id
+                if music is not None:
+                    music.sections = fallback.sections
+                    self.save_music_structure(slug, music)
+            else:
+                history.active_version_id = None
+
+        self.save_section_history(slug, history)
+        return music, history
+
+    def prune_section_history(
+        self,
+        slug: str,
+        keep_active: bool = True,
+    ) -> SectionHistory:
+        """Prune old section history snapshots, keeping only the active one or clearing all."""
+        history = self.load_section_history(slug)
+        if keep_active:
+            active_snap = next(
+                (snap for snap in history.snapshots if snap.version_id == history.active_version_id),
+                None,
+            )
+            if active_snap is None and history.snapshots:
+                active_snap = history.snapshots[-1]
+            if active_snap is not None:
+                history.snapshots = [active_snap]
+                history.active_version_id = active_snap.version_id
+            else:
+                history.snapshots = []
+                history.active_version_id = None
+        else:
+            history.snapshots = []
+            history.active_version_id = None
+
+        return self.save_section_history(slug, history)
 
     # --- Storyboard variants ---
 

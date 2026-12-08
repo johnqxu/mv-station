@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Captions,
+  FileText,
+  Loader2,
   Pause,
   Play,
   SkipBack,
   SkipForward,
 } from 'lucide-react'
-import type { MusicStructure, ResolvedShot } from '../types/studio'
+import type { MusicStructure, ResolvedShot, VideoJobState } from '../types/studio'
 import {
   CAMERA_MOVE_LABELS,
   MEDIA_LEVEL_META,
@@ -14,6 +16,8 @@ import {
   TRANSITION_LABELS,
   formatSectionLabel,
   formatTimecode,
+  formatVideoStrategyBadge,
+  formatVideoStrategyTooltip,
   sectionColor,
 } from '../utils/labels'
 
@@ -25,6 +29,7 @@ interface ProgressivePlayerProps {
   currentTime: number
   isPlaying: boolean
   selectedShotId: string | null
+  activeVideoJob?: VideoJobState | null
   audioRef: React.RefObject<HTMLAudioElement>
   onTimeUpdate: (time: number) => void
   onPlayingChange: (playing: boolean) => void
@@ -65,6 +70,7 @@ export function ProgressivePlayer({
   shots,
   currentTime,
   isPlaying,
+  activeVideoJob = null,
   audioRef,
   onTimeUpdate,
   onPlayingChange,
@@ -72,6 +78,7 @@ export function ProgressivePlayer({
   onSelectShot,
 }: ProgressivePlayerProps) {
   const [showLyrics, setShowLyrics] = useState(true)
+  const [showShotText, setShowShotText] = useState(true)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const rafRef = useRef<number | null>(null)
 
@@ -131,20 +138,38 @@ export function ProgressivePlayer({
     return music.beats.some((b) => Math.abs(b - currentTime) < 0.08)
   }, [music, currentTime])
 
+  const syncVideoElement = useCallback(
+    (vid: HTMLVideoElement, shot: ResolvedShot) => {
+      if (shot.media_level !== 'L3') return
+      // Aligned clips already match exact shot duration via FFmpeg setpts; do NOT compound speed_factor.
+      const isAligned = Boolean(shot.video.aligned_mp4)
+      const rate = isAligned ? 1 : shot.video.speed_factor || 1
+      if (Math.abs(vid.playbackRate - rate) > 0.01) {
+        vid.playbackRate = rate
+      }
+      const rawTarget = Math.max(0, (currentTime - shot.start_s) * rate)
+      const clampedTarget =
+        Number.isFinite(vid.duration) && vid.duration > 0
+          ? Math.min(rawTarget, Math.max(0, vid.duration - 0.04))
+          : rawTarget
+      if (Math.abs(vid.currentTime - clampedTarget) > 0.2) {
+        vid.currentTime = clampedTarget
+      }
+      if (isPlaying && vid.paused) {
+        vid.play().catch(() => undefined)
+      } else if (!isPlaying && !vid.paused) {
+        vid.pause()
+      }
+    },
+    [currentTime, isPlaying],
+  )
+
   // Keep L3 video element in sync with master audio clock
   useEffect(() => {
     const vid = videoRef.current
     if (!vid || !currentShot || currentShot.media_level !== 'L3') return
-    const targetTime = Math.max(0, (currentTime - currentShot.start_s) * (currentShot.video.speed_factor || 1))
-    if (Math.abs(vid.currentTime - targetTime) > 0.25) {
-      vid.currentTime = targetTime
-    }
-    if (isPlaying && vid.paused) {
-      vid.play().catch(() => undefined)
-    } else if (!isPlaying && !vid.paused) {
-      vid.pause()
-    }
-  }, [currentShot, currentTime, isPlaying])
+    syncVideoElement(vid, currentShot)
+  }, [currentShot, syncVideoElement])
 
   // Keyboard shortcuts: Space (play/pause), Left/Right or J/L (jump shot)
   useEffect(() => {
@@ -227,6 +252,39 @@ export function ProgressivePlayer({
   const levelMeta = currentShot ? MEDIA_LEVEL_META[currentShot.media_level] : MEDIA_LEVEL_META.L0
   const energyGlow = currentShot ? Math.min(0.32, 0.08 + currentShot.energy * 0.24) : 0.1
 
+  // Build ordered display keyframes:
+  // - I2V or single image: show 1 image across entire shot duration
+  // - FL2V with 2+ images: pick first & last frames and split duration evenly 50% / 50%
+  const displayKeyframes = useMemo(() => {
+    if (!currentShot || currentShot.media_level !== 'L2' || !currentShot.preview_keyframe_urls.length) {
+      return []
+    }
+    const urls = currentShot.preview_keyframe_urls
+    if (currentShot.keyframe_strategy.video_mode === 'i2v' || urls.length === 1) {
+      return [urls[0]]
+    }
+    if (currentShot.keyframe_strategy.video_mode === 'fl2v' && urls.length >= 2) {
+      return [urls[0], urls[urls.length - 1]]
+    }
+    return urls
+  }, [currentShot])
+
+  const frameCount = displayKeyframes.length
+  const activeFrameIdx =
+    frameCount <= 1 ? 0 : Math.min(frameCount - 1, Math.floor(shotProgress * frameCount))
+  const segmentProgress =
+    frameCount <= 1
+      ? shotProgress
+      : Math.min(1, Math.max(0, shotProgress * frameCount - activeFrameIdx))
+  const frameSegmentLabel =
+    currentShot?.media_level === 'L2' && frameCount >= 2
+      ? currentShot.keyframe_strategy.video_mode === 'fl2v' && frameCount === 2
+        ? activeFrameIdx === 0
+          ? '首帧 1/2'
+          : '尾帧 2/2'
+        : `第 ${activeFrameIdx + 1}/${frameCount} 帧`
+      : null
+
   return (
     <div className="flex h-full flex-col justify-between bg-canvas p-3">
       {/* Hidden Master Audio Element */}
@@ -283,35 +341,38 @@ export function ProgressivePlayer({
               <>
                 {currentShot.media_level === 'L3' && currentShot.preview_video_url && (
                   <video
+                    key={currentShot.preview_video_url}
                     ref={videoRef}
                     src={currentShot.preview_video_url}
                     muted
                     playsInline
+                    onLoadedMetadata={(e) => syncVideoElement(e.currentTarget, currentShot)}
                     className="h-full w-full object-cover"
                   />
                 )}
 
-                {currentShot.media_level === 'L2' && currentShot.preview_keyframe_urls.length > 0 && (
+                {currentShot.media_level === 'L2' && displayKeyframes.length > 0 && (
                   <div className="relative h-full w-full overflow-hidden">
-                    <img
-                      src={currentShot.preview_keyframe_urls[0]}
-                      alt={currentShot.visual_desc}
-                      className="h-full w-full object-cover"
-                      style={{
-                        transform: getKenBurnsTransform(currentShot.camera_move, shotProgress),
-                      }}
-                    />
-                    {currentShot.preview_keyframe_urls.length >= 2 && (
-                      <img
-                        src={currentShot.preview_keyframe_urls[1]}
-                        alt=""
-                        className="absolute inset-0 h-full w-full object-cover"
-                        style={{
-                          opacity: shotProgress,
-                          transform: getKenBurnsTransform(currentShot.camera_move, shotProgress),
-                        }}
-                      />
-                    )}
+                    {displayKeyframes.map((kfUrl, idx) => {
+                      const isActiveFrame = idx === activeFrameIdx
+                      return (
+                        <img
+                          key={`${currentShot.id}-kf-${idx}-${kfUrl}`}
+                          src={kfUrl}
+                          alt={idx === 0 ? currentShot.visual_desc : ''}
+                          className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-150 ${
+                            isActiveFrame ? 'opacity-100' : 'opacity-0'
+                          }`}
+                          style={{
+                            transform: getKenBurnsTransform(
+                              currentShot.camera_move,
+                              isActiveFrame ? segmentProgress : idx < activeFrameIdx ? 1 : 0,
+                            ),
+                          }}
+                        />
+                      )
+                    })}
+                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-black/30" />
                   </div>
                 )}
 
@@ -337,14 +398,23 @@ export function ProgressivePlayer({
                       {currentShot.visual_desc}
                     </p>
                     <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-xs text-muted">
-                      <span className="rounded border border-hairline bg-console/80 px-2 py-0.5">
+                      <span title="景别" className="rounded border border-hairline bg-console/80 px-2 py-0.5">
                         {SHOT_SIZE_LABELS[currentShot.shot_size] || currentShot.shot_size}
                       </span>
-                      <span className="rounded border border-hairline bg-console/80 px-2 py-0.5">
+                      <span title="运镜方式" className="rounded border border-hairline bg-console/80 px-2 py-0.5">
                         {CAMERA_MOVE_LABELS[currentShot.camera_move] || currentShot.camera_move}
                       </span>
-                      <span className="rounded border border-hairline bg-console/80 px-2 py-0.5">
-                        {currentShot.keyframe_strategy.count} 帧 · {currentShot.keyframe_strategy.video_mode.toUpperCase()}
+                      <span
+                        title={formatVideoStrategyTooltip(
+                          currentShot.keyframe_strategy.count,
+                          currentShot.keyframe_strategy.video_mode,
+                        )}
+                        className="cursor-help rounded border border-hairline bg-console/80 px-2 py-0.5 text-ink/85"
+                      >
+                        {formatVideoStrategyBadge(
+                          currentShot.keyframe_strategy.count,
+                          currentShot.keyframe_strategy.video_mode,
+                        )}
                       </span>
                     </div>
                   </div>
@@ -389,18 +459,67 @@ export function ProgressivePlayer({
                 </span>
               </div>
 
-              <span className={`rounded border px-2 py-0.5 text-[11px] font-medium backdrop-blur-sm ${levelMeta.colorClass}`}>
-                {levelMeta.label}
-              </span>
+              <div className="flex items-center gap-2">
+                {activeVideoJob &&
+                  activeVideoJob.shot_id === currentShot.id &&
+                  (activeVideoJob.status === 'queued' || activeVideoJob.status === 'running') && (
+                    <span className="mono-num flex items-center gap-1 rounded border border-amber-cinema/50 bg-black/75 px-2 py-0.5 text-[11px] font-medium text-amber-cinema backdrop-blur-sm">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      视频渲染中 {activeVideoJob.progress_pct}%
+                    </span>
+                  )}
+                {frameSegmentLabel && (
+                  <span className="mono-num rounded border border-amber-cinema/45 bg-black/65 px-2 py-0.5 text-[11px] font-medium text-amber-cinema backdrop-blur-sm">
+                    {frameSegmentLabel}
+                  </span>
+                )}
+                <span className={`rounded border px-2 py-0.5 text-[11px] font-medium backdrop-blur-sm ${levelMeta.colorClass}`}>
+                  {levelMeta.label}
+                </span>
+              </div>
             </div>
           )}
 
-          {/* Bottom Subtitle Bar */}
-          {showLyrics && activeLyric && (
-            <div className="pointer-events-none absolute bottom-4 left-6 right-6 flex justify-center">
-              <div className="rounded bg-black/70 px-3.5 py-1.5 text-center text-sm font-medium text-ink shadow-lg backdrop-blur-sm">
-                {activeLyric}
-              </div>
+          {/* Bottom Overlay Stack: Storyboard Text (on L2/L3 media) + Lyric Bar */}
+          {((showShotText &&
+            currentShot &&
+            (currentShot.media_level === 'L2' || currentShot.media_level === 'L3')) ||
+            (showLyrics && activeLyric)) && (
+            <div className="pointer-events-none absolute inset-x-4 bottom-3 flex flex-col items-center gap-1.5">
+              {showShotText &&
+                currentShot &&
+                (currentShot.media_level === 'L2' || currentShot.media_level === 'L3') && (
+                  <div className="max-w-[92%] rounded border border-white/10 bg-black/70 px-3 py-1.5 text-left shadow-lg backdrop-blur-sm">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-amber-cinema">
+                      <span>{SHOT_SIZE_LABELS[currentShot.shot_size] || currentShot.shot_size}</span>
+                      <span className="text-muted">·</span>
+                      <span>
+                        {CAMERA_MOVE_LABELS[currentShot.camera_move] || currentShot.camera_move}
+                      </span>
+                      <span className="text-muted">·</span>
+                      <span className="text-ink/80">
+                        {formatVideoStrategyBadge(
+                          currentShot.keyframe_strategy.count,
+                          currentShot.keyframe_strategy.video_mode,
+                        )}
+                      </span>
+                      {frameSegmentLabel && (
+                        <span className="rounded bg-amber-cinema/20 px-1 py-0 text-[10px] text-amber-cinema">
+                          {frameSegmentLabel}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 line-clamp-2 text-xs leading-snug text-ink/95 sm:text-[13px]">
+                      {currentShot.visual_desc}
+                    </p>
+                  </div>
+                )}
+
+              {showLyrics && activeLyric && (
+                <div className="rounded bg-black/75 px-3.5 py-1 text-center text-sm font-medium text-ink shadow-lg backdrop-blur-sm">
+                  {activeLyric}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -462,12 +581,23 @@ export function ProgressivePlayer({
           </span>
         </div>
 
-        <div className="flex items-center gap-3 justify-self-end text-muted">
+        <div className="flex items-center gap-2 justify-self-end text-muted">
           {music && (
             <span className="mono-num hidden xl:inline">
               BPM {music.bpm.toFixed(1)} · {music.sections.length} 段
             </span>
           )}
+          <button
+            type="button"
+            onClick={() => setShowShotText((v) => !v)}
+            title="在关键帧/视频画面下方显示文字分镜描述"
+            className={`flex items-center gap-1 rounded px-2 py-1 transition ${
+              showShotText ? 'bg-elevated text-amber-cinema' : 'text-muted hover:text-ink'
+            }`}
+          >
+            <FileText className="h-3.5 w-3.5" />
+            分镜文案
+          </button>
           <button
             type="button"
             onClick={() => setShowLyrics((v) => !v)}

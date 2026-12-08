@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     llm_api_key: str = "local"
 
     h3_image_url: str = "http://127.0.0.1:8004"
+    h3_image_cli: str = ""
     h3_video_url: str = "http://127.0.0.1:11234"
 
     host: str = "127.0.0.1"
@@ -56,6 +57,14 @@ class Settings(BaseSettings):
     @property
     def frontend_dist_dir(self) -> Path:
         return self.repo_root / "frontend" / "dist"
+
+    @property
+    def resolved_h3_image_cli(self) -> Path | None:
+        if self.h3_image_cli.strip():
+            cand = Path(self.h3_image_cli).expanduser()
+            return cand if cand.is_file() else None
+        default_cli = Path.home() / "Works" / "maintain" / "h3-image" / "generate.sh"
+        return default_cli if default_cli.is_file() else None
 
 
 def get_settings() -> Settings:

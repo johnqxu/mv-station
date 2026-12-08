@@ -1,12 +1,13 @@
 """Unified Protocol contracts for pluggable LLM, image, video, ref-search, and upscale providers."""
 
-from typing import Literal, Protocol
+from typing import Awaitable, Callable, Literal, Protocol
 from pydantic import BaseModel
 
 
 class ReferenceSlot(BaseModel):
     path: str
-    role: Literal["character", "style", "scene", "composition", "first_frame", "last_frame"]
+    role: Literal["subject", "character", "style", "scene", "composition", "first_frame", "last_frame"] = "subject"
+    label: str = ""
     weight: float = 1.0
 
 
@@ -18,10 +19,12 @@ class LLMProvider(Protocol):
         schema: type[BaseModel],
         images: list[str] | None = None,
         model: str | None = None,
+        history: list[dict[str, str]] | None = None,
         temperature: float | None = None,
         seed: int | None = None,
         enable_thinking: bool = False,
         reasoning_effort: str | None = None,
+        max_tokens: int = 8192,
     ) -> BaseModel: ...
 
 
@@ -41,6 +44,10 @@ class ImageGenProvider(Protocol):
     async def generate(self, req: ImageGenRequest) -> str: ...
 
 
+VideoQualityPreset = Literal["turbo_preview", "standard", "cinema"]
+VideoProgressCallback = Callable[[str, int, int], Awaitable[None] | None]
+
+
 class VideoGenRequest(BaseModel):
     mode: Literal["t2v", "i2v", "fl2v"]
     prompt: str
@@ -50,7 +57,7 @@ class VideoGenRequest(BaseModel):
     first_frame_path: str | None = None
     last_frame_path: str | None = None
     references: list[ReferenceSlot] = []
-    quality_preset: Literal["turbo_preview", "standard"] = "turbo_preview"
+    quality_preset: VideoQualityPreset = "turbo_preview"
     seed: int | None = None
     output_mp4_path: str
 
@@ -66,7 +73,11 @@ class VideoGenProvider(Protocol):
     supported_modes: set[str]
     fps: int
 
-    async def generate(self, req: VideoGenRequest) -> VideoGenResult: ...
+    async def generate(
+        self,
+        req: VideoGenRequest,
+        on_progress: VideoProgressCallback | None = None,
+    ) -> VideoGenResult: ...
 
 
 class RefCandidate(BaseModel):

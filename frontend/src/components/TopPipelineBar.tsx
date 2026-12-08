@@ -4,6 +4,7 @@ import {
   FolderPlus,
   GitCompare,
   Layers,
+  Loader2,
   LogOut,
   Radio,
   SlidersHorizontal,
@@ -21,12 +22,14 @@ interface TopPipelineBarProps {
   activeSlug: string | null
   activeStep: PipelineStep
   activeVariant: string | null
+  storyboardApproved?: boolean
   variants: string[]
   shots: ResolvedShot[]
   modelsStatus: ModelServiceStatus[]
   wsConnected: boolean
   lastExternalSyncAt: number | null
   batchView: boolean
+  activeVideoJobCount?: number
   authEnabled: boolean
   authUsername: string | null
   onSelectProject: (slug: string) => void
@@ -52,12 +55,14 @@ export function TopPipelineBar({
   activeSlug,
   activeStep,
   activeVariant,
+  storyboardApproved = false,
   variants,
   shots,
   modelsStatus,
   wsConnected,
   lastExternalSyncAt,
   batchView,
+  activeVideoJobCount = 0,
   authEnabled,
   authUsername,
   onSelectProject,
@@ -73,14 +78,19 @@ export function TopPipelineBar({
 
   const l1Plus = shots.filter((s) => s.media_level !== 'L0').length
   const l2Plus = shots.filter((s) => s.media_level === 'L2' || s.media_level === 'L3').length
+  const promptedShots = shots.filter((s) => s.keyframes?.some((kf) => Boolean(kf.image_prompt?.trim()))).length
   const l3Count = shots.filter((s) => s.media_level === 'L3').length
   const onlineCount = modelsStatus.filter((m) => m.online).length
   const justSynced = lastExternalSyncAt !== null && Date.now() - lastExternalSyncAt < 3500
 
   function stepBadge(step: PipelineStep): string | null {
     if (!shots.length) return null
-    if (step === 2) return `${shots.length} 镜`
-    if (step === 3) return `${l2Plus}/${shots.length}`
+    if (step === 2) return storyboardApproved ? `已定稿 · ${shots.length} 镜` : `${shots.length} 镜`
+    if (step === 3) {
+      if (l2Plus > 0) return `L2 ${l2Plus}/${shots.length}`
+      if (promptedShots > 0) return `词 ${promptedShots}/${shots.length}`
+      return `0/${shots.length}`
+    }
     if (step === 4) return `${l3Count}/${shots.length}`
     if (step === 1 && l1Plus > 0) return `L1+ ${l1Plus}`
     return null
@@ -150,13 +160,22 @@ export function TopPipelineBar({
               }`}
             >
               <span>{step.label}</span>
+              {step.id === 4 && activeVideoJobCount > 0 && (
+                <Loader2 className={`h-3 w-3 animate-spin ${active ? 'text-canvas' : 'text-amber-cinema'}`} />
+              )}
               {badge && (
                 <span
                   className={`mono-num rounded px-1.5 py-0.5 text-[10px] leading-none ${
-                    active ? 'bg-canvas/20 text-canvas' : 'bg-canvas text-muted'
+                    active
+                      ? 'bg-canvas/20 text-canvas'
+                      : step.id === 4 && activeVideoJobCount > 0
+                        ? 'bg-amber-cinema/20 text-amber-cinema'
+                        : step.id === 2 && storyboardApproved
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-canvas text-muted'
                   }`}
                 >
-                  {badge}
+                  {step.id === 4 && activeVideoJobCount > 0 ? `${badge} · 渲染中` : badge}
                 </span>
               )}
             </button>

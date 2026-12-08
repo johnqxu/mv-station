@@ -23,6 +23,7 @@ export function ProjectLauncher({
 }: ProjectLauncherProps) {
   const [title, setTitle] = useState('')
   const [mode, setMode] = useState('story_character')
+  const [noProtagonist, setNoProtagonist] = useState(false)
   const [aspectRatio, setAspectRatio] = useState<'16:9' | '9:16'>('16:9')
   const [theme, setTheme] = useState('')
   const [visualStyle, setVisualStyle] = useState('')
@@ -49,9 +50,10 @@ export function ProjectLauncher({
     form.append(
       'brief_json',
       JSON.stringify({
+        no_protagonist: noProtagonist,
         theme,
         visual_style: visualStyle,
-        protagonist,
+        protagonist: noProtagonist ? '' : protagonist,
         aspect_ratio: aspectRatio,
         pacing_preference: mode === 'visual_impact' ? 'beat_driven' : 'narrative',
       }),
@@ -93,10 +95,13 @@ export function ProjectLauncher({
           {modes.map((m) => {
             const selected = mode === m.id
             return (
-              <button
+                <button
                 key={m.id}
                 type="button"
-                onClick={() => setMode(m.id)}
+                onClick={() => {
+                  setMode(m.id)
+                  setNoProtagonist(!m.require_character_anchor)
+                }}
                 className={`flex flex-col items-start rounded-md border p-3 text-left transition ${
                   selected
                     ? 'border-amber-cinema bg-amber-cinema/10'
@@ -120,6 +125,35 @@ export function ProjectLauncher({
               </button>
             )
           })}
+        </div>
+
+        {/* Character Mode Toggle */}
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded border border-hairline bg-canvas px-3 py-2 text-xs">
+          <span className="text-muted">角色设定模式</span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setNoProtagonist(false)}
+              className={`rounded px-2.5 py-1 transition ${
+                !noProtagonist
+                  ? 'bg-amber-cinema font-semibold text-canvas'
+                  : 'border border-hairline text-muted hover:text-ink'
+              }`}
+            >
+              固定主角 · 锁一致性
+            </button>
+            <button
+              type="button"
+              onClick={() => setNoProtagonist(true)}
+              className={`rounded px-2.5 py-1 transition ${
+                noProtagonist
+                  ? 'bg-amber-cinema font-semibold text-canvas'
+                  : 'border border-hairline text-muted hover:text-ink'
+              }`}
+            >
+              无主角模式 · 免主角设定
+            </button>
+          </div>
         </div>
       </div>
 
@@ -166,7 +200,7 @@ export function ProjectLauncher({
       </div>
 
       {/* Quick Brief */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <div className={`grid grid-cols-1 gap-3 ${noProtagonist ? 'sm:grid-cols-2' : 'sm:grid-cols-3'}`}>
         <div>
           <label className="mb-1 block text-xs text-muted">核心主题 / 故事</label>
           <input
@@ -187,16 +221,18 @@ export function ProjectLauncher({
             className="w-full rounded border border-hairline bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-amber-cinema focus:outline-none"
           />
         </div>
-        <div>
-          <label className="mb-1 block text-xs text-muted">主角设定（选填）</label>
-          <input
-            type="text"
-            placeholder="例如：穿黑色长风衣的短发女孩"
-            value={protagonist}
-            onChange={(e) => setProtagonist(e.target.value)}
-            className="w-full rounded border border-hairline bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-amber-cinema focus:outline-none"
-          />
-        </div>
+        {!noProtagonist && (
+          <div>
+            <label className="mb-1 block text-xs text-muted">主角设定（选填）</label>
+            <input
+              type="text"
+              placeholder="例如：穿黑色长风衣的短发女孩"
+              value={protagonist}
+              onChange={(e) => setProtagonist(e.target.value)}
+              className="w-full rounded border border-hairline bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-amber-cinema focus:outline-none"
+            />
+          </div>
+        )}
       </div>
 
       {error && (

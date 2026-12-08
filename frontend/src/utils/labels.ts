@@ -71,6 +71,52 @@ export const MEDIA_LEVEL_META: Record<MediaLevel, { label: string; colorClass: s
   L3: { label: 'L3 成片视频', colorClass: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40', borderHex: '#22C55E' },
 }
 
+export type VideoMode = 't2v' | 'i2v' | 'fl2v'
+
+export const VIDEO_MODE_META: Record<
+  VideoMode,
+  {
+    shortLabel: string
+    selectLabel: string
+    description: string
+  }
+> = {
+  i2v: {
+    shortLabel: '首帧生视频',
+    selectLabel: '首帧生视频（先画开头图驱动）',
+    description: '先生成 1 张开头画面（首帧），再让视频模型基于这张图动起来，适合大多数常规镜头。',
+  },
+  fl2v: {
+    shortLabel: '首尾帧过渡',
+    selectLabel: '首尾帧过渡（开头+结尾图演变）',
+    description: '先生成开头与结尾共 2 张关键帧，视频模型在两张图之间平滑演变，适合大运镜或构图巨变。',
+  },
+  t2v: {
+    shortLabel: '纯文字生视频',
+    selectLabel: '纯文字生视频（不先画图直接生成）',
+    description: '不先画关键帧，直接根据画面文字生成视频，适合抽象光影、氛围粒子等镜头。',
+  },
+}
+
+export const KEYFRAME_ROLE_LABELS: Record<'first_frame' | 'mid_frame' | 'last_frame', string> = {
+  first_frame: '开头首帧',
+  mid_frame: '中间过渡帧',
+  last_frame: '结尾尾帧',
+}
+
+export function formatVideoStrategyBadge(count: number, mode: string): string {
+  const key = (mode in VIDEO_MODE_META ? mode : 'i2v') as VideoMode
+  if (key === 't2v') return '纯文字生视频'
+  return `${count}张关键帧 · ${VIDEO_MODE_META[key].shortLabel}`
+}
+
+export function formatVideoStrategyTooltip(count: number, mode: string): string {
+  const key = (mode in VIDEO_MODE_META ? mode : 'i2v') as VideoMode
+  const meta = VIDEO_MODE_META[key]
+  if (key === 't2v') return `生成方式：${meta.shortLabel}。${meta.description}`
+  return `生成方式：计划画 ${count} 张关键帧，采用「${meta.shortLabel}」。${meta.description}`
+}
+
 export function formatTimecode(seconds: number): string {
   const s = Math.max(0, seconds)
   const mins = Math.floor(s / 60)

@@ -6,11 +6,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from mv_studio.api.routes import auth, projects, storyboard, system
+from mv_studio.api.routes import auth, keyframes, projects, storyboard, system, videos
 from mv_studio.config import Settings, get_settings
 from mv_studio.core.auth import LoginRateLimiter, extract_authenticated_user
 from mv_studio.core.watcher import ProjectWatcherHub
 from mv_studio.core.workspace import WorkspaceManager
+from mv_studio.providers.video_generator import VideoJobManager
+from mv_studio.providers.video_h3 import H3VideoProvider
 
 PUBLIC_API_PATHS = frozenset({
     "/api/health",
@@ -25,6 +27,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     workspace = WorkspaceManager(cfg)
     workspace.ensure_initialized()
     watcher_hub = ProjectWatcherHub(workspace.projects_dir)
+    video_jobs = VideoJobManager(workspace, H3VideoProvider(base_url=cfg.h3_video_url))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -32,6 +35,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            await video_jobs.shutdown()
             await watcher_hub.stop()
 
     app = FastAPI(
@@ -42,6 +46,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = cfg
     app.state.workspace = workspace
     app.state.watcher_hub = watcher_hub
+    app.state.video_jobs = video_jobs
     app.state.login_limiter = LoginRateLimiter()
 
     @app.middleware("http")
@@ -73,6 +78,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(system.router)
     app.include_router(projects.router)
     app.include_router(storyboard.router)
+    app.include_router(keyframes.router)
+    app.include_router(videos.router)
 
     @app.websocket("/ws/projects/{slug}")
     async def project_ws(websocket: WebSocket, slug: str):

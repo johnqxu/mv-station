@@ -4,6 +4,8 @@ import base64
 import json
 import mimetypes
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -30,6 +32,41 @@ def _strip_reasoning_and_fences(raw: str) -> str:
 
 def _encode_image_data_url(path_str: str) -> str:
     p = Path(path_str)
+    try:
+        if p.is_file() and p.stat().st_size > 350_000:
+            ffmpeg = shutil.which("ffmpeg")
+            if not ffmpeg:
+                for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"):
+                    if Path(cand).is_file():
+                        ffmpeg = cand
+                        break
+            if ffmpeg:
+                proc = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-v",
+                        "error",
+                        "-i",
+                        str(p),
+                        "-vf",
+                        "scale='min(768,iw)':-2",
+                        "-q:v",
+                        "4",
+                        "-f",
+                        "image2pipe",
+                        "-vcodec",
+                        "mjpeg",
+                        "pipe:1",
+                    ],
+                    capture_output=True,
+                    timeout=8,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    b64 = base64.b64encode(proc.stdout).decode("ascii")
+                    return f"data:image/jpeg;base64,{b64}"
+    except Exception:
+        pass
+
     mime, _ = mimetypes.guess_type(p.name)
     mime = mime or "image/png"
     b64 = base64.b64encode(p.read_bytes()).decode("ascii")
@@ -58,10 +95,12 @@ class OpenAICompatibleLLMProvider:
         schema: type[T],
         images: list[str] | None = None,
         model: str | None = None,
+        history: list[dict[str, str]] | None = None,
         temperature: float | None = None,
         seed: int | None = None,
         enable_thinking: bool = False,
         reasoning_effort: str | None = None,
+        max_tokens: int = 8192,
     ) -> T:
         target_model = model or self.default_model
         if images:
@@ -75,10 +114,17 @@ class OpenAICompatibleLLMProvider:
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
         ]
+        if history:
+            for item in history:
+                role = item.get("role")
+                content = item.get("content")
+                if role in ("user", "assistant") and content:
+                    messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": user_content})
 
         last_err: Exception | None = None
+        current_max_tokens = max_tokens
         async with httpx.AsyncClient(timeout=self.timeout_s) as client:
             for attempt in range(2):
                 effective_temp = (0.35 if attempt == 0 else 0.15) if temperature is None else temperature
@@ -86,7 +132,7 @@ class OpenAICompatibleLLMProvider:
                     "model": target_model,
                     "messages": messages,
                     "temperature": effective_temp,
-                    "max_tokens": 8192,
+                    "max_tokens": current_max_tokens,
                 }
                 if seed is not None:
                     payload["seed"] = seed
@@ -103,7 +149,9 @@ class OpenAICompatibleLLMProvider:
                 )
                 resp.raise_for_status()
                 body = resp.json()
-                msg = body["choices"][0]["message"]
+                choice = body["choices"][0]
+                finish_reason = choice.get("finish_reason")
+                msg = choice["message"]
                 raw_text = (msg.get("content") or "").strip()
                 if not raw_text and msg.get("reasoning_content"):
                     last_err = ValueError("模型思考内容过长且未返回有效正文 JSON")
@@ -121,15 +169,27 @@ class OpenAICompatibleLLMProvider:
                     return schema.model_validate(data)
                 except (json.JSONDecodeError, ValidationError) as err:
                     last_err = err
-                    messages.append({"role": "assistant", "content": raw_text})
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "上一次输出的 JSON 格式或字段校验失败，请仅输出修正后的纯 JSON 对象，"
-                                f"不要任何额外说明。错误信息：{err}"
-                            ),
-                        }
-                    )
+                    if finish_reason == "length":
+                        current_max_tokens = max(current_max_tokens, 12288)
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "上一次输出因超过长度上限被截断，请大幅精简多余空格换行，"
+                                    "用紧凑单行 JSON 输出完整闭合对象，不要包含任何多余文字。"
+                                ),
+                            }
+                        )
+                    else:
+                        messages.append({"role": "assistant", "content": raw_text})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "上一次输出的 JSON 格式或字段校验失败，请仅输出修正后的纯 JSON 对象，"
+                                    f"不要任何额外说明。错误信息：{err}"
+                                ),
+                            }
+                        )
 
         raise ValueError(f"模型未能输出符合 {schema.__name__} 结构的合法 JSON：{last_err}")

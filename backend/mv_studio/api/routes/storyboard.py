@@ -4,12 +4,11 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from mv_studio.api.deps import get_app_settings, get_workspace
-from mv_studio.config import Settings
+from mv_studio.api.deps import get_llm_provider, get_workspace
 from mv_studio.core.diff_engine import compare_variants, compute_variant_metrics
 from mv_studio.core.validator import validate_storyboard
 from mv_studio.core.workspace import WorkspaceManager, utc_now_iso
-from mv_studio.providers.llm_openai import OpenAICompatibleLLMProvider
+from mv_studio.providers.base import LLMProvider
 from mv_studio.providers.storyboard_generator import generate_storyboard_with_llm
 from mv_studio.schemas import (
     EvalLogEntry,
@@ -33,6 +32,10 @@ class GenerateStoryboardPayload(BaseModel):
     model: str | None = None
     activate: bool = True
     snap_beats: bool = True
+
+
+class ApproveStoryboardPayload(BaseModel):
+    approved: bool = True
 
 
 class CreateEvalLogPayload(BaseModel):
@@ -161,7 +164,7 @@ async def generate_storyboard(
     slug: str,
     payload: GenerateStoryboardPayload | None = None,
     workspace: WorkspaceManager = Depends(get_workspace),
-    settings: Settings = Depends(get_app_settings),
+    llm: LLMProvider = Depends(get_llm_provider),
 ):
     req = payload or GenerateStoryboardPayload()
     try:
@@ -169,11 +172,6 @@ async def generate_storyboard(
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    llm = OpenAICompatibleLLMProvider(
-        base_url=settings.llm_base_url,
-        default_model=req.model or settings.llm_model,
-        api_key=settings.llm_api_key,
-    )
     try:
         doc = await generate_storyboard_with_llm(
             workspace=workspace,
@@ -202,6 +200,30 @@ async def validate_active(slug: str, workspace: WorkspaceManager = Depends(get_w
     mode = workspace.get_mode(cfg.mode)
     lexicon = workspace.get_lexicon()
     return validate_storyboard(doc, music=music, mode=mode, lexicon=lexicon)
+
+
+@router.post("/storyboard/approve")
+async def approve_active_storyboard(
+    slug: str,
+    payload: ApproveStoryboardPayload | None = None,
+    workspace: WorkspaceManager = Depends(get_workspace),
+):
+    req = payload or ApproveStoryboardPayload()
+    try:
+        workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    doc = workspace.load_active_storyboard(slug)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="当前项目尚无生效分镜脚本。")
+    if req.approved and not doc.shots:
+        raise HTTPException(status_code=400, detail="分镜脚本为空，无法确认定稿。")
+
+    doc.approved = req.approved
+    doc.approved_at = utc_now_iso() if req.approved else None
+    saved = workspace.save_variant(slug, doc, activate=True)
+    return _enrich_storyboard(workspace, slug, saved)
 
 
 @router.get("/diff")

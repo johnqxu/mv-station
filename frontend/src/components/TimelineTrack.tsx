@@ -169,6 +169,19 @@ export function TimelineTrack({
             const meta = MEDIA_LEVEL_META[shot.media_level]
             const dur = Math.max(0.1, shot.end_s - shot.start_s)
             const cardWidth = Math.max(152, Math.min(270, Math.round(dur * 42)))
+            const thumbUrls =
+              shot.preview_keyframe_urls.length > 0
+                ? shot.keyframe_strategy.video_mode === 'i2v' ||
+                  shot.preview_keyframe_urls.length === 1
+                  ? [shot.preview_keyframe_urls[0]]
+                  : [
+                      shot.preview_keyframe_urls[0],
+                      shot.preview_keyframe_urls[shot.preview_keyframe_urls.length - 1],
+                    ]
+                : shot.preview_ref_url
+                  ? [shot.preview_ref_url]
+                  : []
+            const hasThumb = thumbUrls.length > 0
 
             return (
               <button
@@ -182,7 +195,7 @@ export function TimelineTrack({
                   width: `${cardWidth}px`,
                   borderTopColor: meta.borderHex,
                 }}
-                className={`group flex shrink-0 flex-col justify-between rounded border border-t-[3px] p-2 text-left transition ${
+                className={`group relative flex shrink-0 flex-col justify-between overflow-hidden rounded border border-t-[3px] p-2 text-left transition ${
                   selected
                     ? 'border-amber-cinema bg-elevated shadow-md'
                     : playingNow
@@ -190,25 +203,51 @@ export function TimelineTrack({
                       : 'border-hairline bg-canvas hover:border-slate-600'
                 }`}
               >
-                <div className="flex w-full items-center justify-between gap-1 text-[11px]">
+                {hasThumb && (
+                  <div className="pointer-events-none absolute inset-0">
+                    {thumbUrls.length >= 2 && shot.keyframe_strategy.video_mode === 'fl2v' ? (
+                      <div className="grid h-full w-full grid-cols-2">
+                        <img
+                          src={thumbUrls[0]}
+                          alt=""
+                          className="h-full w-full border-r border-black/40 object-cover opacity-55"
+                        />
+                        <img
+                          src={thumbUrls[1]}
+                          alt=""
+                          className="h-full w-full object-cover opacity-55"
+                        />
+                      </div>
+                    ) : (
+                      <img
+                        src={thumbUrls[0]}
+                        alt=""
+                        className="h-full w-full object-cover opacity-55"
+                      />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-b from-black/75 via-black/45 to-black/85" />
+                  </div>
+                )}
+
+                <div className="relative z-10 flex w-full items-center justify-between gap-1 text-[11px]">
                   <span className="mono-num font-semibold text-amber-cinema">
                     #{String(shot.index).padStart(2, '0')}
                   </span>
-                  <span className="mono-num text-muted">
+                  <span className="mono-num text-ink/80">
                     {shot.start_s.toFixed(1)}–{shot.end_s.toFixed(1)}s
                   </span>
                 </div>
 
-                <p className="my-1 line-clamp-2 text-xs leading-snug text-ink">
+                <p className="relative z-10 my-1 line-clamp-2 text-xs leading-snug text-ink drop-shadow-sm">
                   {shot.visual_desc}
                 </p>
 
-                <div className="flex w-full items-center justify-between text-[10px] text-muted">
+                <div className="relative z-10 flex w-full items-center justify-between text-[10px] text-ink/80">
                   <span className="truncate">
                     {SHOT_SIZE_LABELS[shot.shot_size] || shot.shot_size} ·{' '}
                     {TRANSITION_LABELS[shot.transition_out.type] || shot.transition_out.type}
                   </span>
-                  <span className="mono-num shrink-0 rounded bg-console px-1 py-0.5 text-[10px]">
+                  <span className="mono-num shrink-0 rounded bg-console/85 px-1 py-0.5 text-[10px] text-ink">
                     {shot.media_level}
                   </span>
                 </div>

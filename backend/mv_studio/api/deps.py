@@ -8,8 +8,13 @@ import httpx
 from mv_studio.config import Settings, get_settings
 from mv_studio.core.watcher import ProjectWatcherHub
 from mv_studio.core.workspace import WorkspaceManager
-from mv_studio.providers.base import LLMProvider
+from mv_studio.providers.base import ImageGenProvider, LLMProvider, VideoGenProvider
+from mv_studio.providers.image_h3 import H3ImageProvider
 from mv_studio.providers.llm_openai import OpenAICompatibleLLMProvider
+from mv_studio.providers.ref_search import WebRefSearchProvider
+from mv_studio.providers.upscaler import LocalImageUpscaler
+from mv_studio.providers.video_generator import VideoJobManager
+from mv_studio.providers.video_h3 import H3VideoProvider
 from mv_studio.schemas import ModelServiceStatus
 
 
@@ -40,6 +45,56 @@ def get_llm_provider(
         default_model=settings.llm_model,
         api_key=settings.llm_api_key,
     )
+
+
+def get_image_provider(
+    request: Request,
+    settings: Settings = Depends(get_app_settings),
+) -> ImageGenProvider:
+    injected = getattr(request.app.state, "image_provider", None)
+    if injected is not None:
+        return injected
+    return H3ImageProvider(
+        base_url=settings.h3_image_url,
+        cli_path=settings.resolved_h3_image_cli,
+    )
+
+
+def get_ref_search_provider(request: Request) -> WebRefSearchProvider:
+    injected = getattr(request.app.state, "ref_search_provider", None)
+    if injected is not None:
+        return injected
+    return WebRefSearchProvider()
+
+
+def get_upscaler(request: Request) -> LocalImageUpscaler:
+    injected = getattr(request.app.state, "upscaler", None)
+    if injected is not None:
+        return injected
+    return LocalImageUpscaler()
+
+
+def get_video_provider(
+    request: Request,
+    settings: Settings = Depends(get_app_settings),
+) -> VideoGenProvider:
+    injected = getattr(request.app.state, "video_provider", None)
+    if injected is not None:
+        return injected
+    return H3VideoProvider(base_url=settings.h3_video_url)
+
+
+def get_video_jobs(request: Request) -> VideoJobManager:
+    existing = getattr(request.app.state, "video_jobs", None)
+    injected_provider = getattr(request.app.state, "video_provider", None)
+    if existing is not None:
+        if injected_provider is not None and existing.provider is not injected_provider:
+            existing.provider = injected_provider
+        return existing
+    provider = injected_provider or H3VideoProvider(base_url=get_app_settings(request).h3_video_url)
+    mgr = VideoJobManager(get_workspace(request), provider)
+    request.app.state.video_jobs = mgr
+    return mgr
 
 
 async def probe_local_services(settings: Settings) -> list[ModelServiceStatus]:

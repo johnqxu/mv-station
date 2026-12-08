@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { setUnauthorizedHandler, studioApi } from './api/client'
 import { BatchTableView } from './components/BatchTableView'
+import { BriefCoCreateModal } from './components/BriefCoCreateModal'
 import { InspectorPanel } from './components/InspectorPanel'
+import { KeyframePromptCoCreateModal } from './components/KeyframePromptCoCreateModal'
 import { LoginScreen } from './components/LoginScreen'
 import { ProgressivePlayer } from './components/ProgressivePlayer'
 import { ProjectLauncher } from './components/ProjectLauncher'
@@ -9,17 +11,25 @@ import { ProjectManagerModal } from './components/ProjectManagerModal'
 import { TimelineTrack } from './components/TimelineTrack'
 import { TopPipelineBar } from './components/TopPipelineBar'
 import { VariantDiffModal } from './components/VariantDiffModal'
+import { VideoPromptCoCreateModal } from './components/VideoPromptCoCreateModal'
 import type {
   BriefConfig,
+  KeyframeItem,
+  KeyframeStrategy,
   ModeConfig,
   ModelServiceStatus,
   MusicSection,
   PipelineStep,
   ProjectDetailResponse,
   ProjectSummary,
+  RefCandidateItem,
+  RefRole,
   ResolvedShot,
   Shot,
   StoryboardResponse,
+  TransitionType,
+  VideoJobState,
+  VideoQualityPreset,
 } from './types/studio'
 
 export function App() {
@@ -40,6 +50,23 @@ export function App() {
   const [manageOpen, setManageOpen] = useState(false)
   const [managingSlug, setManagingSlug] = useState<string | null>(null)
   const [diffOpen, setDiffOpen] = useState(false)
+  const [briefCoCreateOpen, setBriefCoCreateOpen] = useState(false)
+  const [coCreateSeedBrief, setCoCreateSeedBrief] = useState<BriefConfig | null>(null)
+  const [promptCoCreateTarget, setPromptCoCreateTarget] = useState<{
+    shotId: string
+    keyframeId: string
+  } | null>(null)
+  const [videoPromptCoCreateShotId, setVideoPromptCoCreateShotId] = useState<string | null>(null)
+  const [keyframeRecommendInfo, setKeyframeRecommendInfo] = useState<{
+    slug: string
+    shotId: string
+    summary: string
+    model: string
+  } | null>(null)
+  const [lastGenInfoByKf, setLastGenInfoByKf] = useState<
+    Record<string, { usedReferenceCount: number; autoFusedReferences: boolean }>
+  >({})
+  const [videoJobs, setVideoJobs] = useState<VideoJobState[]>([])
   const [batchView, setBatchView] = useState(false)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [bannerError, setBannerError] = useState<string | null>(null)
@@ -57,6 +84,7 @@ export function App() {
   const [authUsername, setAuthUsername] = useState<string | null>(null)
 
   const audioRef = useRef<HTMLAudioElement>(null)
+  const completedJobIdsRef = useRef<Set<string>>(new Set())
 
   const loadBootstrap = useCallback(async () => {
     try {
@@ -76,12 +104,19 @@ export function App() {
 
   const loadProjectData = useCallback(async (slug: string) => {
     try {
-      const [detail, sb] = await Promise.all([
+      const [detail, sb, jobsRes] = await Promise.all([
         studioApi.getProject(slug),
         studioApi.getStoryboard(slug),
+        studioApi.listVideoJobs(slug).catch(() => ({ jobs: [] as VideoJobState[] })),
       ])
       setProjectDetail(detail)
       setStoryboardData(sb)
+      setVideoJobs(jobsRes.jobs)
+      for (const j of jobsRes.jobs) {
+        if (j.status === 'completed') {
+          completedJobIdsRef.current.add(j.job_id)
+        }
+      }
       setSelectedShotId((prev) => {
         if (prev && sb.resolved_shots.some((s) => s.id === prev)) return prev
         return sb.resolved_shots[0]?.id ?? null
@@ -133,8 +168,52 @@ export function App() {
     setCurrentTime(0)
     setIsPlaying(false)
     setSectionRefineInfo(null)
+    setBriefCoCreateOpen(false)
+    setPromptCoCreateTarget(null)
+    setVideoPromptCoCreateShotId(null)
+    setKeyframeRecommendInfo(null)
+    setVideoJobs([])
+    completedJobIdsRef.current.clear()
     loadProjectData(activeSlug)
   }, [authReady, authenticated, activeSlug, loadProjectData])
+
+  const hasActiveVideoJobs = useMemo(
+    () => videoJobs.some((j) => j.status === 'queued' || j.status === 'running'),
+    [videoJobs],
+  )
+
+  useEffect(() => {
+    if (!authReady || !authenticated || !activeSlug || !hasActiveVideoJobs) return
+    let cancelled = false
+    const poll = async () => {
+      try {
+        const { jobs } = await studioApi.listVideoJobs(activeSlug)
+        if (cancelled) return
+        setVideoJobs(jobs)
+        let shouldRefreshStoryboard = false
+        for (const j of jobs) {
+          if (j.status === 'completed' && !completedJobIdsRef.current.has(j.job_id)) {
+            completedJobIdsRef.current.add(j.job_id)
+            shouldRefreshStoryboard = true
+          }
+        }
+        if (shouldRefreshStoryboard) {
+          const sb = await studioApi.getStoryboard(activeSlug)
+          if (!cancelled) {
+            setStoryboardData(sb)
+            studioApi.listProjects().then(setProjects).catch(() => undefined)
+          }
+        }
+      } catch {
+        // silent retry on next poll interval
+      }
+    }
+    const timer = window.setInterval(poll, 2500)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [authReady, authenticated, activeSlug, hasActiveVideoJobs])
 
   // WebSocket hot reload when Antigravity / Codex edits project files on disk
   useEffect(() => {
@@ -301,6 +380,45 @@ export function App() {
     }
   }
 
+  async function handleDeleteSectionSnapshot(versionId: string) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction('delete_section_history')
+    try {
+      const res = await studioApi.deleteSectionSnapshot(activeSlug, versionId)
+      setSectionRefineInfo(null)
+      setProjectDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              music: res.music ?? prev.music,
+              section_history: res.section_history,
+            }
+          : prev,
+      )
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleClearSectionHistory(keepActive: boolean) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction('clear_section_history')
+    try {
+      const res = await studioApi.clearSectionHistory(activeSlug, keepActive)
+      setProjectDetail((prev) =>
+        prev ? { ...prev, section_history: res.section_history } : prev,
+      )
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
   async function handleRefineSections() {
     if (!activeSlug) return
     setBannerError(null)
@@ -378,6 +496,398 @@ export function App() {
     }
   }
 
+  async function handleApproveStoryboard(approved: boolean, advanceToStep3 = false) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction('approve_storyboard')
+    try {
+      const sb = await studioApi.approveStoryboard(activeSlug, approved)
+      setStoryboardData(sb)
+      if (approved && advanceToStep3) {
+        setBatchView(false)
+        setActiveStep(3)
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleUpdateShotKeyframes(
+    shotId: string,
+    payload: { keyframe_strategy?: KeyframeStrategy; keyframes: KeyframeItem[] },
+  ) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction('save_keyframes')
+    try {
+      const sb = await studioApi.updateShotKeyframes(activeSlug, shotId, payload)
+      setStoryboardData(sb)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleRecommendShotKeyframes(shotId: string) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction('recommend_keyframes')
+    try {
+      const res = await studioApi.recommendShotKeyframes(activeSlug, shotId)
+      setStoryboardData(res)
+      setKeyframeRecommendInfo({
+        slug: activeSlug,
+        shotId,
+        summary: res.summary,
+        model: res.model,
+      })
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleGenerateKeyframePrompt(shotId: string, kfId: string, desc: string) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction(`prompt:${kfId}`)
+    try {
+      const res = await studioApi.generateKeyframePrompt(activeSlug, shotId, kfId, {
+        desc,
+        confirm_desc: true,
+      })
+      setStoryboardData(res)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleGenerateAllShotPrompts(shotId: string, overwrite = false) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction('generate_all_prompts')
+    try {
+      const res = await studioApi.generateAllShotPrompts(activeSlug, shotId, { overwrite })
+      setStoryboardData(res)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleGenerateKeyframeImage(
+    shotId: string,
+    kfId: string,
+    prompt?: string,
+    useReference = true,
+  ) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction(`gen_img:${kfId}`)
+    try {
+      const res = await studioApi.generateKeyframeImage(activeSlug, shotId, kfId, {
+        ...(prompt ? { prompt } : {}),
+        use_reference: useReference,
+      })
+      setStoryboardData(res)
+      setLastGenInfoByKf((prev) => ({
+        ...prev,
+        [kfId]: {
+          usedReferenceCount: res.used_reference_count ?? 0,
+          autoFusedReferences: Boolean(res.auto_fused_references),
+        },
+      }))
+      studioApi.listProjects().then(setProjects).catch(() => undefined)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleGenerateShotKeyframeImages(shotId: string, overwrite = false) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction('gen_shot_imgs')
+    try {
+      const res = await studioApi.generateShotKeyframeImages(activeSlug, shotId, {
+        only_confirmed: true,
+        overwrite,
+        use_reference: true,
+      })
+      setStoryboardData(res)
+      studioApi.listProjects().then(setProjects).catch(() => undefined)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleUploadKeyframeReference(shotId: string, kfId: string, files: File[]) {
+    if (!activeSlug || files.length === 0) return
+    setBannerError(null)
+    setBusyAction(`ref_up:${kfId}`)
+    try {
+      const res = await studioApi.uploadKeyframeReference(activeSlug, shotId, kfId, files, {
+        autoUpscale: true,
+      })
+      setStoryboardData(res)
+      studioApi.listProjects().then(setProjects).catch(() => undefined)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleSearchKeyframeReferences(
+    shotId: string,
+    kfId: string,
+    query?: string,
+  ): Promise<RefCandidateItem[]> {
+    if (!activeSlug) return []
+    setBannerError(null)
+    setBusyAction(`ref_search:${kfId}`)
+    try {
+      const res = await studioApi.searchKeyframeReferences(activeSlug, shotId, kfId, {
+        query,
+        limit: 12,
+      })
+      setStoryboardData(res)
+      return res.candidates
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+      return []
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleSelectWebReference(
+    shotId: string,
+    kfId: string,
+    candidate: RefCandidateItem,
+    label?: string,
+  ) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction(`ref_web:${kfId}`)
+    try {
+      const res = await studioApi.selectWebReference(activeSlug, shotId, kfId, {
+        url: candidate.url_or_path,
+        thumb_url: candidate.thumb_url,
+        source: candidate.source,
+        auto_upscale: true,
+        ...(label?.trim() ? { label: label.trim() } : {}),
+      })
+      setStoryboardData(res)
+      studioApi.listProjects().then(setProjects).catch(() => undefined)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleUpdateKeyframeReference(
+    shotId: string,
+    kfId: string,
+    refId: string,
+    payload: { label?: string; role?: RefRole; move?: 'up' | 'down' },
+  ) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction(`ref_patch:${kfId}:${refId}`)
+    try {
+      const res = await studioApi.updateKeyframeReference(activeSlug, shotId, kfId, refId, payload)
+      setStoryboardData(res)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleUpscaleKeyframeReference(shotId: string, kfId: string, refId?: string) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction(`ref_upscale:${kfId}`)
+    try {
+      const res = await studioApi.upscaleKeyframeReference(activeSlug, shotId, kfId, refId)
+      setStoryboardData(res)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleClearKeyframeReference(shotId: string, kfId: string, refId?: string) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction(`ref_del:${kfId}`)
+    try {
+      const res = await studioApi.clearKeyframeReference(activeSlug, shotId, kfId, refId)
+      setStoryboardData(res)
+      studioApi.listProjects().then(setProjects).catch(() => undefined)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleSelectKeyframeImage(
+    shotId: string,
+    kfId: string,
+    selectedKeyframe: string | null,
+    confirm: boolean,
+  ) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction(`kf_img_sel:${kfId}`)
+    try {
+      const res = await studioApi.selectKeyframeImage(activeSlug, shotId, kfId, {
+        selected_keyframe: selectedKeyframe,
+        confirm,
+      })
+      setStoryboardData(res)
+      studioApi.listProjects().then(setProjects).catch(() => undefined)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleGenerateShotVideo(
+    shotId: string,
+    payload: {
+      prompt?: string
+      quality_preset?: VideoQualityPreset
+      require_confirmed_keyframes?: boolean
+    } = {},
+  ) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction(`video_gen:${shotId}`)
+    try {
+      await studioApi.generateShotVideo(activeSlug, shotId, {
+        ...payload,
+        require_confirmed_keyframes: payload.require_confirmed_keyframes ?? true,
+      })
+      const { jobs } = await studioApi.listVideoJobs(activeSlug)
+      setVideoJobs(jobs)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleBatchGenerateVideos(
+    payload: {
+      shot_ids?: string[]
+      quality_preset?: VideoQualityPreset
+      overwrite?: boolean
+      require_confirmed_keyframes?: boolean
+    } = {},
+  ) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction('video_batch')
+    try {
+      const res = await studioApi.generateBatchVideos(activeSlug, {
+        ...payload,
+        require_confirmed_keyframes: payload.require_confirmed_keyframes ?? true,
+      })
+      const { jobs } = await studioApi.listVideoJobs(activeSlug)
+      setVideoJobs(jobs)
+      if (res.queued_count === 0 && res.skipped.length > 0) {
+        setBannerError(`暂无可排队的镜头：${res.skipped[0]?.reason || '请先在第 3 步生成并确认关键帧图片'}`)
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleCancelVideoJob(jobId: string) {
+    if (!activeSlug) return
+    setBannerError(null)
+    try {
+      await studioApi.cancelVideoJob(activeSlug, jobId)
+      const [{ jobs }, sb] = await Promise.all([
+        studioApi.listVideoJobs(activeSlug),
+        studioApi.getStoryboard(activeSlug),
+      ])
+      setVideoJobs(jobs)
+      setStoryboardData(sb)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  async function handleUpdateShotVideo(
+    shotId: string,
+    payload: {
+      prompt?: string
+      quality_preset?: VideoQualityPreset
+      selected_aligned_mp4?: string
+      transition_in?: TransitionType
+      transition_out?: TransitionType
+      transition_duration_s?: number
+    },
+  ) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction(`video_upd:${shotId}`)
+    try {
+      const res = await studioApi.updateShotVideo(activeSlug, shotId, payload)
+      setStoryboardData(res)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleDeleteShotVideo(shotId: string) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction(`video_del:${shotId}`)
+    try {
+      const res = await studioApi.deleteShotVideo(activeSlug, shotId)
+      setStoryboardData(res)
+      studioApi.listProjects().then(setProjects).catch(() => undefined)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handlePreviewShotInPlayer = useCallback((shot: ResolvedShot) => {
+    setSelectedShotId(shot.id)
+    const target = Math.max(0, shot.start_s + 0.01)
+    const audio = audioRef.current
+    if (audio) {
+      audio.currentTime = target
+      audio.play().catch(() => undefined)
+    }
+    setCurrentTime(target)
+    setIsPlaying(true)
+  }, [])
+
   async function handleActivateVariant(variantId: string) {
     if (!activeSlug) return
     setBannerError(null)
@@ -424,6 +934,22 @@ export function App() {
     return `/api/projects/${activeSlug}/media/${projectDetail.project.audio_file}`
   }, [activeSlug, projectDetail?.project.audio_file])
 
+  const activeVideoJobCount = useMemo(
+    () => videoJobs.filter((j) => j.status === 'queued' || j.status === 'running').length,
+    [videoJobs],
+  )
+  const playerCurrentShotJob = useMemo(() => {
+    if (!shots.length) return null
+    const cur =
+      shots.find((s) => currentTime >= s.start_s && currentTime < s.end_s) ?? shots[0] ?? null
+    if (!cur) return null
+    return (
+      videoJobs.find(
+        (j) => j.shot_id === cur.id && (j.status === 'queued' || j.status === 'running'),
+      ) ?? null
+    )
+  }, [shots, currentTime, videoJobs])
+
   if (!authReady) {
     return (
       <div className="flex h-screen items-center justify-center bg-canvas text-xs text-muted">
@@ -443,12 +969,14 @@ export function App() {
         activeSlug={activeSlug}
         activeStep={activeStep}
         activeVariant={storyboardData?.active_variant ?? null}
+        storyboardApproved={Boolean(storyboardData?.storyboard?.approved)}
         variants={storyboardData?.variants ?? []}
         shots={shots}
         modelsStatus={modelsStatus}
         wsConnected={wsConnected}
         lastExternalSyncAt={lastExternalSyncAt}
         batchView={batchView}
+        activeVideoJobCount={activeVideoJobCount}
         authEnabled={authEnabled}
         authUsername={authUsername}
         onSelectProject={(slug) => setActiveSlug(slug)}
@@ -489,9 +1017,15 @@ export function App() {
           <BatchTableView
             shots={shots}
             selectedShotId={selectedShotId}
+            storyboardApproved={Boolean(storyboardData?.storyboard?.approved)}
             busyAction={busyAction}
             onSelectShot={handleSelectShot}
             onSaveShots={handleSaveShots}
+            onApproveStoryboard={handleApproveStoryboard}
+            onGoToStep={(s) => {
+              setBatchView(false)
+              setActiveStep(s)
+            }}
           />
         </main>
       ) : (
@@ -507,6 +1041,7 @@ export function App() {
                 currentTime={currentTime}
                 isPlaying={isPlaying}
                 selectedShotId={selectedShotId}
+                activeVideoJob={playerCurrentShotJob}
                 audioRef={audioRef}
                 onTimeUpdate={setCurrentTime}
                 onPlayingChange={setIsPlaying}
@@ -523,6 +1058,7 @@ export function App() {
                 mode={activeMode}
                 music={projectDetail.music}
                 sectionHistory={projectDetail.section_history ?? null}
+                storyboard={storyboardData?.storyboard ?? null}
                 shots={shots}
                 selectedShot={selectedShot}
                 validation={storyboardData?.validation ?? null}
@@ -530,8 +1066,14 @@ export function App() {
                 busyAction={busyAction}
                 onSeek={handleSeek}
                 onSaveBrief={handleSaveBrief}
+                onOpenBriefCoCreate={(currentDraft) => {
+                  setCoCreateSeedBrief(currentDraft)
+                  setBriefCoCreateOpen(true)
+                }}
                 onSaveSections={handleSaveSections}
                 onRollbackSections={handleRollbackSections}
+                onDeleteSectionSnapshot={handleDeleteSectionSnapshot}
+                onClearSectionHistory={handleClearSectionHistory}
                 onRefineSections={handleRefineSections}
                 onAnalyzeAudio={handleAnalyzeAudio}
                 sectionRefineInfo={
@@ -540,7 +1082,44 @@ export function App() {
                 onDismissRefineInfo={() => setSectionRefineInfo(null)}
                 onGenerateStoryboard={handleGenerateStoryboard}
                 onSaveShots={handleSaveShots}
+                onApproveStoryboard={handleApproveStoryboard}
+                keyframeRecommendInfo={
+                  keyframeRecommendInfo?.slug === activeSlug
+                    ? {
+                        shotId: keyframeRecommendInfo.shotId,
+                        summary: keyframeRecommendInfo.summary,
+                        model: keyframeRecommendInfo.model,
+                      }
+                    : null
+                }
+                onDismissKeyframeRecommendInfo={() => setKeyframeRecommendInfo(null)}
+                onRecommendShotKeyframes={handleRecommendShotKeyframes}
+                onUpdateShotKeyframes={handleUpdateShotKeyframes}
+                onGenerateKeyframePrompt={handleGenerateKeyframePrompt}
+                onGenerateAllShotPrompts={handleGenerateAllShotPrompts}
+                onGenerateKeyframeImage={handleGenerateKeyframeImage}
+                onGenerateShotKeyframeImages={handleGenerateShotKeyframeImages}
+                onUploadKeyframeReference={handleUploadKeyframeReference}
+                onSearchKeyframeReferences={handleSearchKeyframeReferences}
+                onSelectWebReference={handleSelectWebReference}
+                onUpdateKeyframeReference={handleUpdateKeyframeReference}
+                onUpscaleKeyframeReference={handleUpscaleKeyframeReference}
+                onClearKeyframeReference={handleClearKeyframeReference}
+                keyframeGenInfoById={lastGenInfoByKf}
+                onOpenPromptCoCreate={(shotId, keyframeId) =>
+                  setPromptCoCreateTarget({ shotId, keyframeId })
+                }
+                onSelectKeyframeImage={handleSelectKeyframeImage}
+                onGoToStep={setActiveStep}
                 onSelectShotId={(id) => setSelectedShotId(id)}
+                videoJobs={videoJobs}
+                onPreviewShotInPlayer={handlePreviewShotInPlayer}
+                onGenerateShotVideo={handleGenerateShotVideo}
+                onBatchGenerateVideos={handleBatchGenerateVideos}
+                onCancelVideoJob={handleCancelVideoJob}
+                onUpdateShotVideo={handleUpdateShotVideo}
+                onDeleteShotVideo={handleDeleteShotVideo}
+                onOpenVideoPromptCoCreate={(shotId) => setVideoPromptCoCreateShotId(shotId)}
               />
             </div>
           </div>
@@ -580,6 +1159,77 @@ export function App() {
           onClose={() => setDiffOpen(false)}
         />
       )}
+
+      {activeSlug && projectDetail && (
+        <BriefCoCreateModal
+          open={briefCoCreateOpen}
+          slug={activeSlug}
+          projectTitle={projectDetail.project.title}
+          modeName={activeMode?.name || projectDetail.project.mode}
+          music={projectDetail.music}
+          initialBrief={coCreateSeedBrief ?? projectDetail.brief}
+          onClose={() => setBriefCoCreateOpen(false)}
+          onApplyBrief={async (updatedBrief) => {
+            await handleSaveBrief(updatedBrief)
+          }}
+        />
+      )}
+
+      {activeSlug && projectDetail && promptCoCreateTarget && (() => {
+        const targetShot = shots.find((s) => s.id === promptCoCreateTarget.shotId) ?? null
+        const targetKf =
+          targetShot?.keyframes.find((k) => k.id === promptCoCreateTarget.keyframeId) ?? null
+        return (
+          <KeyframePromptCoCreateModal
+            open={true}
+            slug={activeSlug}
+            shot={targetShot}
+            keyframe={targetKf}
+            aspectRatio={projectDetail.brief.aspect_ratio || projectDetail.project.aspect_ratio}
+            noProtagonist={projectDetail.brief.no_protagonist}
+            onClose={() => setPromptCoCreateTarget(null)}
+            onApplyPrompt={async (updates) => {
+              if (!targetShot || !targetKf) return
+              const nextKeyframes = targetShot.keyframes.map((k) =>
+                k.id === targetKf.id
+                  ? {
+                      ...k,
+                      desc: updates.desc.trim() ? updates.desc : k.desc,
+                      image_prompt: updates.image_prompt,
+                      negative_prompt: updates.negative_prompt,
+                      prompt_notes: updates.prompt_notes,
+                      desc_confirmed: true,
+                      prompt_confirmed: true,
+                    }
+                  : k,
+              )
+              await handleUpdateShotKeyframes(targetShot.id, {
+                keyframe_strategy: targetShot.keyframe_strategy,
+                keyframes: nextKeyframes,
+              })
+            }}
+          />
+        )
+      })()}
+
+      {activeSlug && projectDetail && videoPromptCoCreateShotId && (() => {
+        const targetShot = shots.find((s) => s.id === videoPromptCoCreateShotId) ?? null
+        return (
+          <VideoPromptCoCreateModal
+            open={true}
+            slug={activeSlug}
+            shot={targetShot}
+            aspectRatio={projectDetail.brief.aspect_ratio || projectDetail.project.aspect_ratio}
+            noProtagonist={projectDetail.brief.no_protagonist}
+            currentPrompt={targetShot?.video.prompt ?? ''}
+            onClose={() => setVideoPromptCoCreateShotId(null)}
+            onApplyPrompt={async (videoPrompt) => {
+              if (!targetShot) return
+              await handleUpdateShotVideo(targetShot.id, { prompt: videoPrompt })
+            }}
+          />
+        )
+      })()}
 
       <ProjectManagerModal
         open={manageOpen}

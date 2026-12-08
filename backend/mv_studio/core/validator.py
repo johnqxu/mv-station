@@ -127,7 +127,7 @@ def validate_storyboard(
                     severity="warning",
                     shot_id=shot.id,
                     code="FL2V_KEYFRAME_COUNT",
-                    message=f"镜头 #{shot.index} 使用 FL2V 模式，建议 keyframe_strategy.count >= 2。",
+                    message=f"镜头 #{shot.index} 使用「首尾帧过渡」模式，建议关键帧数量至少设为 2 张。",
                 )
             )
 

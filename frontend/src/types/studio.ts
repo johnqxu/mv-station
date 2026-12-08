@@ -3,6 +3,7 @@ export type TransitionType = 'cut' | 'crossfade' | 'fade_black' | 'flash_white' 
 export type PipelineStep = 1 | 2 | 3 | 4 | 5
 
 export interface BriefConfig {
+  no_protagonist: boolean
   theme: string
   visual_style: string
   color_palette: string
@@ -105,17 +106,67 @@ export interface TransitionSpec {
   beat_locked: boolean
 }
 
+export interface RefCandidateItem {
+  source: string
+  url_or_path: string
+  thumb_url: string
+  width: number
+  height: number
+  title: string
+  tags?: string[]
+}
+
+export interface UpscaleResult {
+  output_path: string
+  orig_width: number
+  orig_height: number
+  width: number
+  height: number
+  upscaled: boolean
+  method: string
+}
+
+export type RefRole = 'subject' | 'scene' | 'style' | 'composition' | 'character'
+
+export interface KeyframeReferenceItem {
+  id: string
+  path: string
+  label: string
+  role: RefRole
+  source: string
+  orig_width: number
+  orig_height: number
+  width: number
+  height: number
+  upscaled: boolean
+  upscale_method: string
+}
+
 export interface KeyframeItem {
   id: string
   role: 'first_frame' | 'last_frame' | 'mid_frame'
   desc: string
   search_queries: string[]
-  ref_candidates: Record<string, unknown>[]
+  ref_candidates: RefCandidateItem[]
+  reference_images?: KeyframeReferenceItem[]
   selected_ref_hd: string | null
   use_character_anchor: boolean
   generated_candidates: string[]
   selected_keyframe: string | null
   status: string
+  image_prompt?: string
+  negative_prompt?: string
+  prompt_notes?: string
+  desc_confirmed?: boolean
+  prompt_confirmed?: boolean
+  image_confirmed?: boolean
+  ref_source?: string
+  ref_orig_width?: number
+  ref_orig_height?: number
+  ref_width?: number
+  ref_height?: number
+  ref_upscaled?: boolean
+  ref_upscale_method?: string
 }
 
 export interface KeyframeStrategy {
@@ -124,13 +175,25 @@ export interface KeyframeStrategy {
   rationale: string
 }
 
+export type VideoQualityPreset = 'turbo_preview' | 'standard' | 'cinema'
+
 export interface VideoSpec {
   provider: string
+  mode: string | null
+  quality_preset: VideoQualityPreset | string
+  prompt: string
   status: string
   raw_mp4: string | null
   aligned_mp4: string | null
+  generated_candidates: string[]
+  duration_s: number
+  width: number
+  height: number
+  fps: number
+  frames: number
   speed_factor: number
   seed: number | null
+  error: string | null
 }
 
 export interface Shot {
@@ -155,6 +218,7 @@ export interface ResolvedShot extends Shot {
   media_level: MediaLevel
   preview_ref_url: string | null
   preview_keyframe_urls: string[]
+  history_keyframe_images?: string[]
   preview_video_url: string | null
 }
 
@@ -165,6 +229,8 @@ export interface StoryboardDocument {
   mode: string
   created_at: string
   notes: string
+  approved?: boolean
+  approved_at?: string | null
   shots: Shot[]
 }
 
@@ -257,6 +323,153 @@ export interface DiffReport {
   metrics_a: VariantMetrics
   metrics_b: VariantMetrics
   shot_diffs: ShotDiffItem[]
+}
+
+export interface BriefCoCreateMessage {
+  role: 'user' | 'assistant'
+  content: string
+  created_at: string
+  updated_fields: string[]
+  quick_replies: string[]
+}
+
+export interface BriefCoCreateSession {
+  messages: BriefCoCreateMessage[]
+  draft_brief: BriefConfig | null
+  updated_at: string
+}
+
+export interface BriefCoCreateResponse {
+  session: BriefCoCreateSession
+  reply: BriefCoCreateMessage
+  draft_brief: BriefConfig
+  updated_fields: string[]
+  model: string
+}
+
+export interface PromptCoCreateMessage {
+  role: 'user' | 'assistant'
+  content: string
+  created_at: string
+  updated_fields: string[]
+  quick_replies: string[]
+}
+
+export interface PromptCoCreateSession {
+  shot_id: string
+  keyframe_id: string
+  messages: PromptCoCreateMessage[]
+  draft_image_prompt: string
+  draft_negative_prompt: string
+  draft_prompt_notes: string
+  draft_desc: string
+  updated_at: string
+}
+
+export interface PromptCoCreateResponse {
+  session: PromptCoCreateSession
+  reply: PromptCoCreateMessage
+  draft_image_prompt: string
+  draft_negative_prompt: string
+  draft_prompt_notes: string
+  draft_desc: string
+  updated_fields: string[]
+  model: string
+}
+
+export interface RecommendKeyframesResponse extends StoryboardResponse {
+  summary: string
+  model: string
+}
+
+export interface GenerateKeyframePromptResponse extends StoryboardResponse {
+  keyframe: KeyframeItem
+  model: string
+}
+
+export interface GenerateAllShotPromptsResponse extends StoryboardResponse {
+  generated_count: number
+}
+
+export interface GenerateKeyframeImageResponse extends StoryboardResponse {
+  keyframe: KeyframeItem
+  image_rel_path: string
+  used_reference_count?: number
+  used_prompt?: string
+  auto_fused_references?: boolean
+}
+
+export interface GenerateShotImagesResponse extends StoryboardResponse {
+  generated_count: number
+}
+
+export interface SearchReferencesResponse extends StoryboardResponse {
+  query: string
+  candidates: RefCandidateItem[]
+  keyframe: KeyframeItem
+}
+
+export interface ReferenceActionResponse extends StoryboardResponse {
+  keyframe: KeyframeItem
+  upscale: UpscaleResult
+}
+
+export interface VideoJobState {
+  job_id: string
+  slug: string
+  shot_id: string
+  shot_index: number
+  mode: string
+  quality_preset: VideoQualityPreset | string
+  prompt: string
+  seed: number | null
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  stage: string
+  step: number
+  total_steps: number
+  progress_pct: number
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+  aligned_mp4: string | null
+  raw_mp4: string | null
+  error: string | null
+}
+
+export interface GenerateShotVideoResponse {
+  job: VideoJobState
+  already_active: boolean
+}
+
+export interface BatchGenerateVideosResponse {
+  jobs: VideoJobState[]
+  queued_count: number
+  skipped: Array<{ shot_id: string; reason: string }>
+}
+
+export interface ShotVideoActionResponse extends StoryboardResponse {
+  shot: Shot
+}
+
+export interface SelectKeyframeImageResponse extends StoryboardResponse {
+  keyframe: KeyframeItem
+}
+
+export interface VideoPromptCoCreateSession {
+  shot_id: string
+  messages: PromptCoCreateMessage[]
+  draft_video_prompt: string
+  draft_motion_notes: string
+  updated_at: string
+}
+
+export interface VideoPromptCoCreateResponse {
+  session: VideoPromptCoCreateSession
+  reply: PromptCoCreateMessage
+  updated_fields: string[]
+  draft_video_prompt: string
+  draft_motion_notes: string
+  model: string
 }
 
 export interface EvalLogEntry {
