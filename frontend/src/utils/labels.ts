@@ -83,19 +83,23 @@ export const VIDEO_MODE_META: Record<
 > = {
   i2v: {
     shortLabel: '首帧生视频',
-    selectLabel: '首帧生视频（先画开头图驱动）',
+    selectLabel: '单图驱动视频（画 1 张首帧 · I2V）',
     description: '先生成 1 张开头画面（首帧），再让视频模型基于这张图动起来，适合大多数常规镜头。',
   },
   fl2v: {
     shortLabel: '首尾帧过渡',
-    selectLabel: '首尾帧过渡（开头+结尾图演变）',
+    selectLabel: '首尾双帧过渡（画首尾 2 张 · FL2V）',
     description: '先生成开头与结尾共 2 张关键帧，视频模型在两张图之间平滑演变，适合大运镜或构图巨变。',
   },
   t2v: {
     shortLabel: '纯文字生视频',
-    selectLabel: '纯文字生视频（不先画图直接生成）',
+    selectLabel: '纯文字生视频（无需画关键帧 · T2V）',
     description: '不先画关键帧，直接根据画面文字生成视频，适合抽象光影、氛围粒子等镜头。',
   },
+}
+
+export function strategyCountForMode(mode: VideoMode): number {
+  return mode === 'fl2v' ? 2 : 1
 }
 
 export const KEYFRAME_ROLE_LABELS: Record<'first_frame' | 'mid_frame' | 'last_frame', string> = {

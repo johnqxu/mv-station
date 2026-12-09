@@ -962,3 +962,382 @@ class VideoPromptCoCreateSession(BaseModel):
     draft_video_prompt: str = ""
     draft_motion_notes: str = ""
     updated_at: str = ""
+
+
+_SB_COCREATE_ALIASES: dict[str, str] = {
+    "director_feedback": "director_feedback",
+    "feedback": "director_feedback",
+    "instructions": "director_feedback",
+    "instruction": "director_feedback",
+    "修改意见": "director_feedback",
+    "重跑要求": "director_feedback",
+    "导演意见": "director_feedback",
+    "导演指令": "director_feedback",
+    "修改方向": "director_feedback",
+    "scope": "scope",
+    "regen_scope": "scope",
+    "range": "scope",
+    "重跑范围": "scope",
+    "范围": "scope",
+    "target_section_ids": "target_section_ids",
+    "sections": "target_section_ids",
+    "section_ids": "target_section_ids",
+    "目标段落": "target_section_ids",
+    "段落": "target_section_ids",
+    "pacing_note": "pacing_note",
+    "note": "pacing_note",
+    "pacing": "pacing_note",
+    "节奏备注": "pacing_note",
+    "分镜策略": "pacing_note",
+    "备注": "pacing_note",
+}
+
+_SB_PLAN_CONTAINER_KEYS = (
+    "plan_patch",
+    "storyboard_patch",
+    "director_plan",
+    "regen_plan",
+    "patch",
+    "updates",
+    "plan",
+    "changes",
+)
+
+
+def _normalize_scope_val(value: Any) -> Literal["all", "sections"] | None:
+    if value is None:
+        return None
+    raw = str(value).strip().lower()
+    if raw in ("sections", "partial", "part", "部分", "局部", "指定段落"):
+        return "sections"
+    if raw in ("all", "full", "entire", "整首", "全部", "全局"):
+        return "all"
+    return None
+
+
+def _coerce_section_id_list(value: Any) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parts = [p.strip() for p in re.split(r"[,，、\s]+", value) if p.strip()]
+        return parts
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if x is not None and str(x).strip()]
+    return []
+
+
+class StoryboardCoCreatePatch(BaseModel):
+    """Partial plan update proposed by Qwen4 when planning a storyboard re-run."""
+
+    director_feedback: str | None = None
+    scope: Literal["all", "sections"] | None = None
+    target_section_ids: list[str] | None = None
+    pacing_note: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out: dict[str, Any] = {}
+        for raw_k, raw_v in data.items():
+            key_norm = str(raw_k).strip().lower()
+            target = (
+                _SB_COCREATE_ALIASES.get(str(raw_k).strip())
+                or _SB_COCREATE_ALIASES.get(key_norm)
+                or raw_k
+            )
+            if target in ("director_feedback", "pacing_note") and raw_v is not None:
+                raw_v = str(_flatten_prompt_text(raw_v, multiline=False))
+            elif target == "scope":
+                raw_v = _normalize_scope_val(raw_v)
+            elif target == "target_section_ids":
+                raw_v = _coerce_section_id_list(raw_v)
+            if target not in out or out[target] is None:
+                out[target] = raw_v
+        return out
+
+
+class StoryboardCoCreateLLMOutput(BaseModel):
+    """Structured turn response returned by Qwen4 during Step 2 storyboard re-run co-creation."""
+
+    reply: str = ""
+    plan_patch: StoryboardCoCreatePatch = Field(default_factory=StoryboardCoCreatePatch)
+    quick_replies: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _rescue_patch_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        existing_patch = out.get("plan_patch")
+        has_patch_values = isinstance(existing_patch, dict) and any(
+            v is not None and v != "" for v in existing_patch.values()
+        )
+        if not has_patch_values:
+            for alt_key in _SB_PLAN_CONTAINER_KEYS[1:]:
+                alt_val = out.get(alt_key)
+                if isinstance(alt_val, dict) and any(
+                    v is not None and v != "" for v in alt_val.values()
+                ):
+                    out["plan_patch"] = alt_val
+                    has_patch_values = True
+                    break
+        if not has_patch_values:
+            top_patch: dict[str, Any] = {}
+            for raw_k, raw_v in out.items():
+                if raw_k in ("reply", "plan_patch", "quick_replies"):
+                    continue
+                target = (
+                    _SB_COCREATE_ALIASES.get(str(raw_k).strip())
+                    or _SB_COCREATE_ALIASES.get(str(raw_k).strip().lower())
+                )
+                if target:
+                    top_patch[target] = raw_v
+            if top_patch:
+                out["plan_patch"] = top_patch
+        return out
+
+    @field_validator("quick_replies", mode="before")
+    @classmethod
+    def _coerce_quick_replies(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [line.strip() for line in value.splitlines() if line.strip()]
+        if isinstance(value, list):
+            return [str(x).strip() for x in value if x is not None and str(x).strip()]
+        return []
+
+
+class StoryboardCoCreateSession(BaseModel):
+    """Persisted Step 2 storyboard re-run planning session per project."""
+
+    messages: list[PromptCoCreateMessage] = Field(default_factory=list)
+    draft_director_feedback: str = ""
+    draft_scope: Literal["all", "sections"] = "all"
+    draft_target_section_ids: list[str] = Field(default_factory=list)
+    draft_pacing_note: str = ""
+    updated_at: str = ""
+    brief_updated_at: str = ""
+    storyboard_updated_at: str = ""
+    brief_newer_than_session: bool = False
+    brief_newer_than_storyboard: bool = False
+
+
+ReferencePlanStatus = Literal["pending", "adopted", "rejected", "no_match"]
+
+
+def _coerce_kw_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [p.strip() for p in re.split(r"[,，、\n]+", value) if p.strip()]
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if x is not None and str(x).strip()]
+    return []
+
+
+class GalleryCandidate(BaseModel):
+    """Single vector-matched local reference image hit."""
+
+    path: str = ""
+    score: float = 0.0
+    top: str = ""
+    branch: str = ""
+    topic: str = ""
+    name: str = ""
+    width: int = 0
+    height: int = 0
+    preview_url: str = ""
+
+    @field_validator("path", "top", "branch", "topic", "name", "preview_url", mode="before")
+    @classmethod
+    def _coerce_str(cls, value: Any) -> str:
+        return "" if value is None else str(value)
+
+
+class ReferencePlanItem(BaseModel):
+    """Single recommended or manual reference need tied to a shot + wishlist metadata."""
+
+    id: str = ""
+    shot_id: str = ""
+    shot_index: int = 0
+    keyframe_id: str = ""
+    label: str = ""
+    role: RefRole = "subject"
+    reason: str = ""
+    query_zh: str = ""
+    search_keywords: list[str] = Field(default_factory=list)
+    keep_keywords: list[str] = Field(default_factory=list)
+    suggested_branch: str = ""
+    suggested_out_dir: str = ""
+    candidates: list[GalleryCandidate] = Field(default_factory=list)
+    best_score: float = 0.0
+    status: ReferencePlanStatus = "no_match"
+    adopted_gallery_path: str | None = None
+    adopted_ref_id: str | None = None
+    adopted_project_path: str | None = None
+    reject_note: str = ""
+
+    @field_validator(
+        "id",
+        "shot_id",
+        "keyframe_id",
+        "label",
+        "reason",
+        "query_zh",
+        "suggested_branch",
+        "suggested_out_dir",
+        "reject_note",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_str(cls, value: Any) -> str:
+        return "" if value is None else str(value)
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def _normalize_role(cls, value: Any) -> RefRole:
+        raw = str(value or "").strip().lower()
+        key = re.sub(r"[\s-]+", "_", raw)
+        return _REF_ROLE_ALIASES.get(raw) or _REF_ROLE_ALIASES.get(key, "subject")
+
+    @field_validator("search_keywords", "keep_keywords", mode="before")
+    @classmethod
+    def _coerce_lists(cls, value: Any) -> list[str]:
+        return _coerce_kw_list(value)
+
+
+class ReferencePlanDocument(BaseModel):
+    """Persisted per-project Qwen4 reference recommendation + gallery match ledger."""
+
+    schema_version: str = "1.0"
+    project_slug: str = ""
+    variant_id: str = ""
+    match_threshold: float = 0.46
+    summary: str = ""
+    source_model: str = ""
+    gallery_dir: str = ""
+    gallery_count: int = 0
+    updated_at: str = ""
+    items: list[ReferencePlanItem] = Field(default_factory=list)
+
+
+_REF_SLOT_ALIASES: dict[str, str] = {
+    "shot_id": "shot_id",
+    "镜头ID": "shot_id",
+    "镜头": "shot_id",
+    "label": "label",
+    "name": "label",
+    "subject": "label",
+    "名称": "label",
+    "标签": "label",
+    "主体": "label",
+    "role": "role",
+    "类型": "role",
+    "角色": "role",
+    "reason": "reason",
+    "rationale": "reason",
+    "原因": "reason",
+    "说明": "reason",
+    "query_zh": "query_zh",
+    "query": "query_zh",
+    "vector_query": "query_zh",
+    "检索词": "query_zh",
+    "中文检索词": "query_zh",
+    "search_keywords": "search_keywords",
+    "searches": "search_keywords",
+    "keywords": "search_keywords",
+    "搜索词": "search_keywords",
+    "下载关键词": "search_keywords",
+    "keep_keywords": "keep_keywords",
+    "keep": "keep_keywords",
+    "filter_keywords": "keep_keywords",
+    "过滤词": "keep_keywords",
+    "suggested_branch": "suggested_branch",
+    "branch": "suggested_branch",
+    "分类": "suggested_branch",
+    "suggested_out_dir": "suggested_out_dir",
+    "out": "suggested_out_dir",
+    "out_dir": "suggested_out_dir",
+    "dir": "suggested_out_dir",
+    "入库目录": "suggested_out_dir",
+}
+
+
+class RecommendedRefSlot(BaseModel):
+    """Single LLM-planned reference need inside a ShotRefPlanChunkOutput."""
+
+    shot_id: str = ""
+    label: str = ""
+    role: RefRole = "subject"
+    reason: str = ""
+    query_zh: str = ""
+    search_keywords: list[str] = Field(default_factory=list)
+    keep_keywords: list[str] = Field(default_factory=list)
+    suggested_branch: str = ""
+    suggested_out_dir: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out: dict[str, Any] = {}
+        for raw_k, raw_v in data.items():
+            k_str = str(raw_k).strip()
+            target = _REF_SLOT_ALIASES.get(k_str) or _REF_SLOT_ALIASES.get(k_str.lower()) or k_str
+            if target not in out or out[target] in (None, "", []):
+                out[target] = raw_v
+        return out
+
+    @field_validator(
+        "shot_id",
+        "label",
+        "reason",
+        "query_zh",
+        "suggested_branch",
+        "suggested_out_dir",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_str(cls, value: Any) -> str:
+        return "" if value is None else str(value)
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def _normalize_role(cls, value: Any) -> RefRole:
+        raw = str(value or "").strip().lower()
+        key = re.sub(r"[\s-]+", "_", raw)
+        return _REF_ROLE_ALIASES.get(raw) or _REF_ROLE_ALIASES.get(key, "subject")
+
+    @field_validator("search_keywords", "keep_keywords", mode="before")
+    @classmethod
+    def _coerce_lists(cls, value: Any) -> list[str]:
+        return _coerce_kw_list(value)
+
+
+class ShotRefPlanChunkOutput(BaseModel):
+    """Chunked structured output returned by Qwen4 when planning project references."""
+
+    summary: str = ""
+    items: list[RecommendedRefSlot] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_aliases(cls, data: Any) -> Any:
+        if isinstance(data, list):
+            return {"items": data}
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if "items" not in out:
+            for alt in ("recommendations", "refs", "slots", "plan", "list", "需求列表"):
+                if isinstance(out.get(alt), list):
+                    out["items"] = out[alt]
+                    break
+        if out.get("summary") is None:
+            out["summary"] = ""
+        return out

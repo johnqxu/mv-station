@@ -1,7 +1,9 @@
 """OpenAI-compatible LLM/VLM provider targeting local omlx/Qwen4 or MTPLX endpoints."""
 
+import asyncio
 import base64
 import json
+import logging
 import mimetypes
 import re
 import shutil
@@ -13,9 +15,26 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 T = TypeVar("T", bound=BaseModel)
+logger = logging.getLogger(__name__)
 
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE | re.MULTILINE)
+TRANSIENT_HTTP_STATUS_CODES = frozenset({409, 503, 507})
+
+
+def _extract_http_error_detail(resp: httpx.Response) -> str:
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            if isinstance(payload.get("detail"), str) and payload["detail"].strip():
+                return payload["detail"].strip()[:240]
+            err = payload.get("error")
+            if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"].strip():
+                return err["message"].strip()[:240]
+    except Exception:
+        pass
+    text = (resp.text or "").strip()
+    return text[:240] if text else f"HTTP {resp.status_code}"
 
 
 def _strip_reasoning_and_fences(raw: str) -> str:
@@ -82,11 +101,13 @@ class OpenAICompatibleLLMProvider:
         default_model: str,
         api_key: str = "local",
         timeout_s: float = 180.0,
+        transient_retry_delays: tuple[float, ...] = (2.5, 5.0),
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.default_model = default_model
         self.api_key = api_key
         self.timeout_s = timeout_s
+        self.transient_retry_delays = transient_retry_delays
 
     async def complete_json(
         self,
@@ -142,12 +163,49 @@ class OpenAICompatibleLLMProvider:
                 if effective_effort:
                     payload["reasoning_effort"] = effective_effort
 
-                resp = await client.post(
-                    f"{self.base_url}/chat/completions",
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                    json=payload,
-                )
-                resp.raise_for_status()
+                max_transient = len(self.transient_retry_delays)
+                resp: httpx.Response | None = None
+                for t_idx in range(max_transient + 1):
+                    payload["max_tokens"] = current_max_tokens
+                    resp = await client.post(
+                        f"{self.base_url}/chat/completions",
+                        headers={"Authorization": f"Bearer {self.api_key}"},
+                        json=payload,
+                    )
+                    status_code = getattr(resp, "status_code", None)
+                    if status_code is None:
+                        resp.raise_for_status()
+                        break
+                    if status_code not in TRANSIENT_HTTP_STATUS_CODES:
+                        break
+                    detail = _extract_http_error_detail(resp)
+                    logger.warning(
+                        "LLM transient HTTP %d (attempt %d/%d, max_tokens=%d): %s",
+                        status_code,
+                        t_idx + 1,
+                        max_transient + 1,
+                        current_max_tokens,
+                        detail,
+                    )
+                    if t_idx >= max_transient:
+                        if status_code == 507:
+                            raise RuntimeError(
+                                f"本地大模型内存/显存不足 (HTTP 507)：{detail}。请确认 oMLX 未同时驻留多余大模型，或稍候重试。"
+                            )
+                        raise RuntimeError(
+                            f"本地大模型服务繁忙或暂不可用 (HTTP {status_code})：{detail}"
+                        )
+                    if status_code == 507:
+                        current_max_tokens = min(current_max_tokens, 4096)
+                    delay_s = self.transient_retry_delays[t_idx]
+                    if delay_s > 0:
+                        await asyncio.sleep(delay_s)
+
+                assert resp is not None
+                status_code = getattr(resp, "status_code", 200)
+                if status_code >= 400:
+                    detail = _extract_http_error_detail(resp)
+                    raise RuntimeError(f"本地大模型服务异常 (HTTP {status_code})：{detail}")
                 body = resp.json()
                 choice = body["choices"][0]
                 finish_reason = choice.get("finish_reason")

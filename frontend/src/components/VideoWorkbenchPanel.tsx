@@ -1,19 +1,21 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
-  ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Film,
   Layers,
+  ListChecks,
   Loader2,
+  Lock,
   MessageSquareMore,
   Play,
   RefreshCw,
   Save,
-  Sparkles,
   Square,
   Trash2,
   Video,
@@ -22,11 +24,15 @@ import type {
   KeyframeItem,
   PipelineStep,
   ResolvedShot,
+  StageLocks,
   StoryboardDocument,
   TransitionType,
   VideoJobState,
   VideoQualityPreset,
 } from '../types/studio'
+import { BatchVideoModal } from './BatchVideoModal'
+import { KeyframeHistoryPickerModal } from './KeyframeHistoryPickerModal'
+import { StageLockFooter } from './StageLockFooter'
 import {
   CAMERA_MOVE_LABELS,
   SHOT_SIZE_LABELS,
@@ -40,6 +46,7 @@ interface VideoWorkbenchPanelProps {
   projectSlug: string
   aspectRatio: '16:9' | '9:16'
   storyboard: StoryboardDocument | null
+  stageLocks?: StageLocks
   shots: ResolvedShot[]
   selectedShot: ResolvedShot | null
   videoJobs: VideoJobState[]
@@ -82,6 +89,8 @@ interface VideoWorkbenchPanelProps {
     confirm: boolean,
   ) => Promise<void>
   onOpenVideoPromptCoCreate: (shotId: string) => void
+  onToggleStageLock?: (step: 1 | 2 | 3 | 4, locked: boolean) => Promise<void>
+  onOpenAutopilot?: () => void
 }
 
 const QUALITY_OPTIONS: {
@@ -222,6 +231,7 @@ export function VideoWorkbenchPanel({
   projectSlug,
   aspectRatio,
   storyboard,
+  stageLocks,
   shots,
   selectedShot,
   videoJobs,
@@ -237,9 +247,12 @@ export function VideoWorkbenchPanel({
   onDeleteShotVideo,
   onSelectKeyframeImage,
   onOpenVideoPromptCoCreate,
+  onToggleStageLock,
+  onOpenAutopilot,
 }: VideoWorkbenchPanelProps) {
-  const [batchPreset, setBatchPreset] = useState<VideoQualityPreset>('turbo_preview')
-  const [batchOverwrite, setBatchOverwrite] = useState(false)
+  const stageLocked = Boolean(stageLocks?.step4.locked)
+  const [batchModalOpen, setBatchModalOpen] = useState(false)
+  const [transitionsOpen, setTransitionsOpen] = useState(false)
   const [draftPrompt, setDraftPrompt] = useState('')
   const [draftPreset, setDraftPreset] = useState<VideoQualityPreset>('turbo_preview')
   const [draftTransIn, setDraftTransIn] = useState<TransitionType>('cut')
@@ -317,7 +330,6 @@ export function VideoWorkbenchPanel({
   const isSelectedJobActive = Boolean(
     selectedJob && (selectedJob.status === 'queued' || selectedJob.status === 'running'),
   )
-  const batchTargetCount = batchOverwrite ? stats.readyKeyframes : stats.pendingReady
 
   const modeTitle =
     readiness?.mode === 'fl2v'
@@ -350,103 +362,67 @@ export function VideoWorkbenchPanel({
   const lastHistoryOptions = selectedShot ? mergeKeyframeHistoryOptions(selectedShot, lastKfItem) : []
 
   return (
-    <div className="flex h-full flex-col overflow-y-auto border-l border-hairline bg-console p-3.5 text-xs">
-      {/* Header & Readiness Stats */}
-      <div className="space-y-2 border-b border-hairline pb-3">
-        <div className="flex items-start justify-between gap-2">
-          <div>
-            <h2 className="flex items-center gap-1.5 text-sm font-semibold text-ink">
-              <Video className="h-4 w-4 text-amber-cinema" />
-              4. 分镜视频生成与转场台
-            </h2>
-            <p className="mt-0.5 text-[11px] leading-relaxed text-muted">
-              用第 3 步已定稿关键帧驱动 MiniMax H3 生成分镜视频，自动对齐节拍时长并推送至左侧导演台同步预览。
-            </p>
-          </div>
-          {stats.l3Count > 0 && (
-            <button
-              type="button"
-              onClick={() => onGoToStep(5)}
-              className="flex shrink-0 items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/25"
-            >
-              下一步导出
-              <ArrowRight className="h-3 w-3" />
-            </button>
-          )}
+    <div className="flex h-full min-h-0 flex-col border-l border-hairline bg-console text-xs">
+      {/* Sticky Top Header */}
+      <div className="shrink-0 space-y-2 border-b border-hairline px-3.5 py-3">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="flex items-center gap-1.5 text-sm font-semibold text-ink">
+            <Video className="h-4 w-4 text-amber-cinema" />
+            4. 分镜视频与转场
+          </h2>
+          <button
+            type="button"
+            onClick={() => setBatchModalOpen(true)}
+            className={`flex shrink-0 items-center gap-1.5 rounded border px-2.5 py-1 text-[11px] font-medium transition ${
+              stats.activeJobs.length > 0
+                ? 'border-amber-cinema bg-amber-cinema/15 text-amber-cinema'
+                : 'border-hairline bg-canvas text-ink hover:border-amber-cinema/60'
+            }`}
+          >
+            {stats.activeJobs.length > 0 ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <ListChecks className="h-3.5 w-3.5 text-amber-cinema" />
+            )}
+            <span>
+              {stats.activeJobs.length > 0
+                ? `批量队列 (${stats.activeJobs.length} 进行中)`
+                : '批量排队与队列'}
+            </span>
+          </button>
         </div>
 
         <div className="grid grid-cols-3 gap-1.5 text-center">
-          <div className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-1.5">
-            <div className="text-[10px] text-emerald-300">已生成视频 (L3)</div>
-            <div className="mono-num text-sm font-semibold text-ink">
+          <div className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-1">
+            <span className="text-[10px] text-emerald-300">已出片 </span>
+            <span className="mono-num font-semibold text-ink">
               {stats.l3Count}/{shots.length}
-            </div>
+            </span>
           </div>
-          <div className="rounded border border-violet-500/30 bg-violet-500/10 px-2 py-1.5">
-            <div className="text-[10px] text-violet-300">关键帧已就绪</div>
-            <div className="mono-num text-sm font-semibold text-ink">
+          <div className="rounded border border-violet-500/30 bg-violet-500/10 px-2 py-1">
+            <span className="text-[10px] text-violet-300">关键帧就绪 </span>
+            <span className="mono-num font-semibold text-ink">
               {stats.readyKeyframes}/{shots.length}
-            </div>
+            </span>
           </div>
-          <div className="rounded border border-amber-cinema/30 bg-amber-cinema/10 px-2 py-1.5">
-            <div className="text-[10px] text-amber-cinema">队列渲染中</div>
-            <div className="mono-num text-sm font-semibold text-ink">{stats.activeJobs.length}</div>
-          </div>
-        </div>
-
-        {/* Batch Trigger Box */}
-        <div className="space-y-2 rounded border border-hairline bg-canvas p-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] font-medium text-ink">批量串行排队渲染（单卡稳定调度）</span>
-            <label className="flex cursor-pointer items-center gap-1 text-[11px] text-muted">
-              <input
-                type="checkbox"
-                checked={batchOverwrite}
-                onChange={(e) => setBatchOverwrite(e.target.checked)}
-                className="accent-amber-cinema"
-              />
-              覆盖已有视频
-            </label>
-          </div>
-          <div className="flex items-center gap-2">
-            <select
-              value={batchPreset}
-              onChange={(e) => setBatchPreset(e.target.value as VideoQualityPreset)}
-              className="h-8 rounded border border-hairline bg-console px-2 text-[11px] text-ink focus:border-amber-cinema focus:outline-none"
-            >
-              {QUALITY_OPTIONS.map((q) => (
-                <option key={q.id} value={q.id}>
-                  {q.label}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              disabled={busyAction !== null || batchTargetCount === 0}
-              onClick={() =>
-                onBatchGenerateVideos({
-                  quality_preset: batchPreset,
-                  overwrite: batchOverwrite,
-                  require_confirmed_keyframes: true,
-                })
-              }
-              className="flex h-8 flex-1 items-center justify-center gap-1.5 rounded bg-amber-cinema px-2.5 text-[11px] font-semibold text-canvas transition hover:brightness-110 disabled:opacity-45"
-            >
-              {busyAction === 'video_batch' ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5" />
-              )}
-              {batchTargetCount > 0
-                ? `批量生成就绪镜头 (${batchTargetCount} 镜)`
-                : '暂无可排队的新镜头'}
-            </button>
+          <div className="rounded border border-amber-cinema/30 bg-amber-cinema/10 px-2 py-1">
+            <span className="text-[10px] text-amber-cinema">队列渲染 </span>
+            <span className="mono-num font-semibold text-ink">{stats.activeJobs.length}</span>
           </div>
         </div>
       </div>
 
+      {/* Scrollable Body */}
+      <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
+        {stageLocked && (
+          <div className="mb-3 flex items-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-[11px] text-emerald-200">
+            <Lock className="h-3.5 w-3.5 shrink-0" />
+            <span>第 4 步已确认锁定；如需重新生成或切换成片版本，请先在下方点击「解锁修改」。</span>
+          </div>
+        )}
+
       {/* Shot Navigator */}
-      <div className="mt-3 flex items-center gap-1.5">
+      <div className="flex items-center gap-1.5">
         <button
           type="button"
           onClick={() => jumpShot(-1)}
@@ -622,7 +598,7 @@ export function VideoWorkbenchPanel({
                                 {!firstKfItem.image_confirmed && (
                                   <button
                                     type="button"
-                                    disabled={busyAction !== null}
+                                    disabled={stageLocked || busyAction !== null}
                                     onClick={() =>
                                       onSelectKeyframeImage(
                                         selectedShot.id,
@@ -631,7 +607,7 @@ export function VideoWorkbenchPanel({
                                         true,
                                       )
                                     }
-                                    className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/30"
+                                    className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/30 disabled:opacity-45"
                                   >
                                     确认
                                   </button>
@@ -639,10 +615,9 @@ export function VideoWorkbenchPanel({
                                 {firstHistoryOptions.length > 0 && (
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      setPickerOpenForKf((prev) => (prev === 'first' ? null : 'first'))
-                                    }
-                                    className="rounded border border-hairline bg-console px-1.5 py-0.5 text-[10px] text-amber-cinema hover:border-amber-cinema"
+                                    disabled={stageLocked}
+                                    onClick={() => setPickerOpenForKf('first')}
+                                    className="rounded border border-hairline bg-console px-1.5 py-0.5 text-[10px] text-amber-cinema hover:border-amber-cinema disabled:opacity-45"
                                   >
                                     换历史图({firstHistoryOptions.length})
                                   </button>
@@ -686,7 +661,7 @@ export function VideoWorkbenchPanel({
                                 {!lastKfItem.image_confirmed && (
                                   <button
                                     type="button"
-                                    disabled={busyAction !== null}
+                                    disabled={stageLocked || busyAction !== null}
                                     onClick={() =>
                                       onSelectKeyframeImage(
                                         selectedShot.id,
@@ -695,7 +670,7 @@ export function VideoWorkbenchPanel({
                                         true,
                                       )
                                     }
-                                    className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/30"
+                                    className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/30 disabled:opacity-45"
                                   >
                                     确认
                                   </button>
@@ -703,10 +678,9 @@ export function VideoWorkbenchPanel({
                                 {lastHistoryOptions.length > 0 && (
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      setPickerOpenForKf((prev) => (prev === 'last' ? null : 'last'))
-                                    }
-                                    className="rounded border border-hairline bg-console px-1.5 py-0.5 text-[10px] text-amber-cinema hover:border-amber-cinema"
+                                    disabled={stageLocked}
+                                    onClick={() => setPickerOpenForKf('last')}
+                                    className="rounded border border-hairline bg-console px-1.5 py-0.5 text-[10px] text-amber-cinema hover:border-amber-cinema disabled:opacity-45"
                                   >
                                     换历史图({lastHistoryOptions.length})
                                   </button>
@@ -717,64 +691,6 @@ export function VideoWorkbenchPanel({
                         </div>
                       )}
                     </div>
-
-                    {pickerOpenForKf && (() => {
-                      const targetKf = pickerOpenForKf === 'first' ? firstKfItem : lastKfItem
-                      const options = pickerOpenForKf === 'first' ? firstHistoryOptions : lastHistoryOptions
-                      if (!targetKf || !options.length) return null
-                      return (
-                        <div className="space-y-1.5 rounded border border-amber-cinema/45 bg-console p-2">
-                          <div className="flex items-center justify-between text-[10px]">
-                            <span className="font-medium text-amber-cinema">
-                              挑选并锁定「{pickerOpenForKf === 'first' ? '首帧' : '尾帧'}」历史图片（共 {options.length} 张）
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setPickerOpenForKf(null)}
-                              className="text-muted hover:text-ink"
-                            >
-                              收起
-                            </button>
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {options.map((relPath, idx) => {
-                              const url = toMediaUrl(projectSlug, relPath)
-                              if (!url) return null
-                              const isCurrent =
-                                relPath === targetKf.selected_keyframe && Boolean(targetKf.image_confirmed)
-                              const fname = relPath.split('/').pop() || relPath
-                              return (
-                                <button
-                                  key={`pick-${pickerOpenForKf}-${relPath}`}
-                                  type="button"
-                                  disabled={busyAction !== null}
-                                  onClick={async () => {
-                                    await onSelectKeyframeImage(selectedShot.id, targetKf.id, relPath, true)
-                                    setPickerOpenForKf(null)
-                                  }}
-                                  title={`选择并锁定：${fname}`}
-                                  className={`relative h-12 w-20 overflow-hidden rounded border transition ${
-                                    isCurrent
-                                      ? 'border-emerald-400 ring-1 ring-emerald-400/60'
-                                      : 'border-hairline opacity-80 hover:border-amber-cinema hover:opacity-100'
-                                  }`}
-                                >
-                                  <img src={url} alt={fname} className="h-full w-full object-cover" />
-                                  <span className="mono-num absolute left-0.5 top-0.5 rounded bg-black/75 px-1 text-[9px] text-ink">
-                                    #{idx + 1}
-                                  </span>
-                                  {isCurrent && (
-                                    <span className="absolute bottom-0.5 right-0.5 rounded bg-emerald-500 px-1 text-[9px] font-semibold text-canvas">
-                                      已锁
-                                    </span>
-                                  )}
-                                </button>
-                              )
-                            })}
-                          </div>
-                        </div>
-                      )
-                    })()}
                   </div>
                 )
               ) : (
@@ -820,7 +736,7 @@ export function VideoWorkbenchPanel({
                   )}
                   <button
                     type="button"
-                    disabled={busyAction !== null}
+                    disabled={stageLocked || busyAction !== null}
                     onClick={async () => {
                       if (promptDirty) {
                         await onUpdateShotVideo(selectedShot.id, {
@@ -840,13 +756,14 @@ export function VideoWorkbenchPanel({
               </div>
               <textarea
                 rows={3}
+                disabled={stageLocked}
                 value={draftPrompt}
                 onChange={(e) => {
                   setDraftPrompt(e.target.value)
                   setPromptDirty(true)
                 }}
                 placeholder={buildPreviewPromptHint(selectedShot)}
-                className="w-full resize-y rounded border border-hairline bg-console px-2.5 py-1.5 text-xs leading-relaxed text-ink focus:border-amber-cinema focus:outline-none"
+                className="w-full resize-y rounded border border-hairline bg-console px-2.5 py-1.5 text-xs leading-relaxed text-ink focus:border-amber-cinema focus:outline-none disabled:opacity-55"
               />
             </div>
 
@@ -859,8 +776,9 @@ export function VideoWorkbenchPanel({
                     <button
                       key={q.id}
                       type="button"
+                      disabled={stageLocked}
                       onClick={() => setDraftPreset(q.id)}
-                      className={`rounded border p-1.5 text-left transition ${
+                      className={`rounded border p-1.5 text-left transition disabled:opacity-55 ${
                         active
                           ? 'border-amber-cinema bg-amber-cinema/15 text-ink'
                           : 'border-hairline bg-console text-muted hover:text-ink'
@@ -874,69 +792,92 @@ export function VideoWorkbenchPanel({
               </div>
             </div>
 
-            {/* Transitions Editor */}
-            <div className="grid grid-cols-3 gap-2 border-t border-hairline/70 pt-2">
-              <div>
-                <label className="mb-1 block text-[10px] text-muted">入镜转场</label>
-                <select
-                  value={draftTransIn}
-                  onChange={async (e) => {
-                    const next = e.target.value as TransitionType
-                    setDraftTransIn(next)
-                    await onUpdateShotVideo(selectedShot.id, {
-                      transition_in: next,
-                      transition_duration_s: draftTransDur,
-                    })
-                  }}
-                  className="h-7 w-full rounded border border-hairline bg-console px-1.5 text-[11px] text-ink focus:border-amber-cinema focus:outline-none"
-                >
-                  {Object.entries(TRANSITION_LABELS).map(([val, label]) => (
-                    <option key={val} value={val}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-[10px] text-muted">出镜转场</label>
-                <select
-                  value={draftTransOut}
-                  onChange={async (e) => {
-                    const next = e.target.value as TransitionType
-                    setDraftTransOut(next)
-                    await onUpdateShotVideo(selectedShot.id, {
-                      transition_out: next,
-                      transition_duration_s: draftTransDur,
-                    })
-                  }}
-                  className="h-7 w-full rounded border border-hairline bg-console px-1.5 text-[11px] text-ink focus:border-amber-cinema focus:outline-none"
-                >
-                  {Object.entries(TRANSITION_LABELS).map(([val, label]) => (
-                    <option key={val} value={val}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-[10px] text-muted">转场时长 (s)</label>
-                <input
-                  type="number"
-                  min={0.1}
-                  max={1.5}
-                  step={0.1}
-                  value={draftTransDur}
-                  onChange={(e) => setDraftTransDur(Number(e.target.value) || 0.4)}
-                  onBlur={() =>
-                    onUpdateShotVideo(selectedShot.id, {
-                      transition_in: draftTransIn,
-                      transition_out: draftTransOut,
-                      transition_duration_s: draftTransDur,
-                    })
-                  }
-                  className="mono-num h-7 w-full rounded border border-hairline bg-console px-2 text-[11px] text-ink focus:border-amber-cinema focus:outline-none"
-                />
-              </div>
+            {/* Collapsible Transitions Editor */}
+            <div className="border-t border-hairline/70 pt-2">
+              <button
+                type="button"
+                onClick={() => setTransitionsOpen((v) => !v)}
+                className="flex w-full items-center justify-between rounded border border-hairline/70 bg-console px-2.5 py-1.5 text-[11px] text-muted hover:text-ink"
+              >
+                <span>
+                  转场设置：入 {TRANSITION_LABELS[draftTransIn] || draftTransIn} · 出{' '}
+                  {TRANSITION_LABELS[draftTransOut] || draftTransOut} ({draftTransDur}s)
+                </span>
+                {transitionsOpen ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+
+              {transitionsOpen && (
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="mb-1 block text-[10px] text-muted">入镜转场</label>
+                    <select
+                      disabled={stageLocked}
+                      value={draftTransIn}
+                      onChange={async (e) => {
+                        const next = e.target.value as TransitionType
+                        setDraftTransIn(next)
+                        await onUpdateShotVideo(selectedShot.id, {
+                          transition_in: next,
+                          transition_duration_s: draftTransDur,
+                        })
+                      }}
+                      className="h-7 w-full rounded border border-hairline bg-console px-1.5 text-[11px] text-ink focus:border-amber-cinema focus:outline-none disabled:opacity-50"
+                    >
+                      {Object.entries(TRANSITION_LABELS).map(([val, label]) => (
+                        <option key={val} value={val}>
+                          {label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10px] text-muted">出镜转场</label>
+                    <select
+                      disabled={stageLocked}
+                      value={draftTransOut}
+                      onChange={async (e) => {
+                        const next = e.target.value as TransitionType
+                        setDraftTransOut(next)
+                        await onUpdateShotVideo(selectedShot.id, {
+                          transition_out: next,
+                          transition_duration_s: draftTransDur,
+                        })
+                      }}
+                      className="h-7 w-full rounded border border-hairline bg-console px-1.5 text-[11px] text-ink focus:border-amber-cinema focus:outline-none disabled:opacity-50"
+                    >
+                      {Object.entries(TRANSITION_LABELS).map(([val, label]) => (
+                        <option key={val} value={val}>
+                          {label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10px] text-muted">转场时长 (s)</label>
+                    <input
+                      type="number"
+                      min={0.1}
+                      max={1.5}
+                      step={0.1}
+                      disabled={stageLocked}
+                      value={draftTransDur}
+                      onChange={(e) => setDraftTransDur(Number(e.target.value) || 0.4)}
+                      onBlur={() =>
+                        onUpdateShotVideo(selectedShot.id, {
+                          transition_in: draftTransIn,
+                          transition_out: draftTransOut,
+                          transition_duration_s: draftTransDur,
+                        })
+                      }
+                      className="mono-num h-7 w-full rounded border border-hairline bg-console px-2 text-[11px] text-ink focus:border-amber-cinema focus:outline-none disabled:opacity-50"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Active Job Progress / Error / Generate CTA */}
@@ -978,7 +919,7 @@ export function VideoWorkbenchPanel({
 
                 <button
                   type="button"
-                  disabled={!readiness.ready || !readiness.allConfirmed || busyAction !== null}
+                  disabled={stageLocked || !readiness.ready || !readiness.allConfirmed || busyAction !== null}
                   onClick={async () => {
                     setPromptDirty(false)
                     await onGenerateShotVideo(selectedShot.id, {
@@ -1018,9 +959,9 @@ export function VideoWorkbenchPanel({
                 </span>
                 <button
                   type="button"
-                  disabled={busyAction !== null}
+                  disabled={stageLocked || busyAction !== null}
                   onClick={() => onDeleteShotVideo(selectedShot.id)}
-                  className="flex items-center gap-1 text-[11px] text-muted hover:text-rose-300"
+                  className="flex items-center gap-1 text-[11px] text-muted hover:text-rose-300 disabled:opacity-45"
                 >
                   <Trash2 className="h-3 w-3" />
                   移除当前成片
@@ -1084,11 +1025,11 @@ export function VideoWorkbenchPanel({
                         <button
                           key={candRel}
                           type="button"
-                          disabled={busyAction !== null || !candUrl}
+                          disabled={stageLocked || busyAction !== null || !candUrl}
                           onClick={() =>
                             onUpdateShotVideo(selectedShot.id, { selected_aligned_mp4: candRel })
                           }
-                          className={`rounded border px-2 py-1 text-[11px] font-medium transition ${
+                          className={`rounded border px-2 py-1 text-[11px] font-medium transition disabled:opacity-45 ${
                             active
                               ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
                               : 'border-hairline bg-console text-muted hover:text-ink'
@@ -1105,80 +1046,61 @@ export function VideoWorkbenchPanel({
           )}
         </div>
       )}
+      </div>
 
-      {/* Project Render Queue Activity Log */}
-      {videoJobs.length > 0 && (
-        <div className="mt-4 space-y-1.5 rounded border border-hairline bg-canvas p-2.5">
-          <div className="flex items-center justify-between text-[11px] font-medium text-ink">
-            <span>渲染任务队列记录 ({videoJobs.length})</span>
-            {stats.activeJobs.length > 0 && (
-              <span className="text-[10px] text-amber-cinema">
-                进行中 {stats.activeJobs.length} 项
-              </span>
-            )}
-          </div>
-          <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
-            {videoJobs.slice(0, 12).map((job) => {
-              const isActive = job.status === 'running' || job.status === 'queued'
-              const badgeCls =
-                job.status === 'completed'
-                  ? 'bg-emerald-500/15 text-emerald-300'
-                  : job.status === 'running'
-                    ? 'bg-amber-cinema/20 text-amber-cinema'
-                    : job.status === 'queued'
-                      ? 'bg-blue-500/15 text-blue-300'
-                      : job.status === 'cancelled'
-                        ? 'bg-slate-600/25 text-slate-300'
-                        : 'bg-rose-500/15 text-rose-300'
-              const statusText =
-                job.status === 'completed'
-                  ? '完成'
-                  : job.status === 'running'
-                    ? `${job.progress_pct}%`
-                    : job.status === 'queued'
-                      ? '排队'
-                      : job.status === 'cancelled'
-                        ? '已取消'
-                        : '失败'
-              return (
-                <div
-                  key={job.job_id}
-                  onClick={() => {
-                    onSelectShotId(job.shot_id)
-                    const s = shots.find((item) => item.id === job.shot_id)
-                    if (s) onSeek(s.start_s)
-                  }}
-                  className="flex cursor-pointer items-center justify-between gap-2 rounded border border-hairline/70 bg-console px-2 py-1 text-[11px] hover:border-amber-cinema/45"
-                >
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="mono-num shrink-0 font-semibold text-amber-cinema">
-                      #{String(job.shot_index).padStart(2, '0')}
-                    </span>
-                    <span className="truncate text-muted">{job.error || job.stage}</span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <span className={`rounded px-1.5 py-0.5 text-[10px] ${badgeCls}`}>
-                      {statusText}
-                    </span>
-                    {isActive && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          onCancelVideoJob(job.job_id)
-                        }}
-                        className="text-[10px] text-rose-300 hover:underline"
-                      >
-                        取消
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        </div>
+      {onToggleStageLock && onOpenAutopilot && (
+        <StageLockFooter
+          step={4}
+          nextStepLabel="第 5 步成片导出"
+          lockInfo={stageLocks?.step4}
+          stageLocks={stageLocks}
+          readinessSummary={`已生成视频 (L3) ${stats.l3Count}/${shots.length}`}
+          canLock={stats.l3Count > 0}
+          blockReason={stats.l3Count === 0 ? '请至少生成 1 镜视频' : null}
+          busyAction={busyAction}
+          onToggleLock={(locked) => onToggleStageLock(4, locked)}
+          onGoToStep={onGoToStep}
+          onOpenAutopilot={onOpenAutopilot}
+        />
       )}
+
+      <BatchVideoModal
+        open={batchModalOpen}
+        shots={shots}
+        readyKeyframesCount={stats.readyKeyframes}
+        pendingReadyCount={stats.pendingReady}
+        videoJobs={videoJobs}
+        locked={stageLocked}
+        busyAction={busyAction}
+        onClose={() => setBatchModalOpen(false)}
+        onSelectShot={(s) => {
+          onSelectShotId(s.id)
+          onSeek(s.start_s)
+        }}
+        onBatchGenerate={(payload) => onBatchGenerateVideos(payload)}
+        onCancelVideoJob={onCancelVideoJob}
+      />
+
+      {selectedShot && pickerOpenForKf && (() => {
+        const targetKf = pickerOpenForKf === 'first' ? firstKfItem : lastKfItem
+        const options = pickerOpenForKf === 'first' ? firstHistoryOptions : lastHistoryOptions
+        if (!targetKf) return null
+        return (
+          <KeyframeHistoryPickerModal
+            open={true}
+            projectSlug={projectSlug}
+            frameLabel={pickerOpenForKf === 'first' ? '首帧' : '尾帧'}
+            options={options}
+            selectedRel={targetKf.selected_keyframe}
+            confirmed={Boolean(targetKf.image_confirmed)}
+            disabled={stageLocked || busyAction !== null}
+            onClose={() => setPickerOpenForKf(null)}
+            onPickAndConfirm={async (relPath) => {
+              await onSelectKeyframeImage(selectedShot.id, targetKf.id, relPath, true)
+            }}
+          />
+        )
+      })()}
     </div>
   )
 }

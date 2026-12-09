@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { setUnauthorizedHandler, studioApi } from './api/client'
+import { AutopilotModal } from './components/AutopilotModal'
 import { BatchTableView } from './components/BatchTableView'
 import { BriefCoCreateModal } from './components/BriefCoCreateModal'
 import { InspectorPanel } from './components/InspectorPanel'
@@ -8,11 +9,15 @@ import { LoginScreen } from './components/LoginScreen'
 import { ProgressivePlayer } from './components/ProgressivePlayer'
 import { ProjectLauncher } from './components/ProjectLauncher'
 import { ProjectManagerModal } from './components/ProjectManagerModal'
+import { ReferenceLibraryModal } from './components/ReferenceLibraryModal'
+import { StoryboardRegenModal } from './components/StoryboardRegenModal'
 import { TimelineTrack } from './components/TimelineTrack'
 import { TopPipelineBar } from './components/TopPipelineBar'
 import { VariantDiffModal } from './components/VariantDiffModal'
 import { VideoPromptCoCreateModal } from './components/VideoPromptCoCreateModal'
 import type {
+  AutopilotConfig,
+  AutopilotJobState,
   BriefConfig,
   KeyframeItem,
   KeyframeStrategy,
@@ -52,6 +57,8 @@ export function App() {
   const [diffOpen, setDiffOpen] = useState(false)
   const [briefCoCreateOpen, setBriefCoCreateOpen] = useState(false)
   const [coCreateSeedBrief, setCoCreateSeedBrief] = useState<BriefConfig | null>(null)
+  const [storyboardRegenOpen, setStoryboardRegenOpen] = useState(false)
+  const [refPlanOpen, setRefPlanOpen] = useState(false)
   const [promptCoCreateTarget, setPromptCoCreateTarget] = useState<{
     shotId: string
     keyframeId: string
@@ -67,6 +74,8 @@ export function App() {
     Record<string, { usedReferenceCount: number; autoFusedReferences: boolean }>
   >({})
   const [videoJobs, setVideoJobs] = useState<VideoJobState[]>([])
+  const [autopilotJob, setAutopilotJob] = useState<AutopilotJobState | null>(null)
+  const [autopilotOpen, setAutopilotOpen] = useState(false)
   const [batchView, setBatchView] = useState(false)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [bannerError, setBannerError] = useState<string | null>(null)
@@ -85,6 +94,7 @@ export function App() {
 
   const audioRef = useRef<HTMLAudioElement>(null)
   const completedJobIdsRef = useRef<Set<string>>(new Set())
+  const lastAutopilotSigRef = useRef<string>('')
 
   const loadBootstrap = useCallback(async () => {
     try {
@@ -104,14 +114,16 @@ export function App() {
 
   const loadProjectData = useCallback(async (slug: string) => {
     try {
-      const [detail, sb, jobsRes] = await Promise.all([
+      const [detail, sb, jobsRes, autoRes] = await Promise.all([
         studioApi.getProject(slug),
         studioApi.getStoryboard(slug),
         studioApi.listVideoJobs(slug).catch(() => ({ jobs: [] as VideoJobState[] })),
+        studioApi.getAutopilotStatus(slug).catch(() => ({ job: null as AutopilotJobState | null })),
       ])
       setProjectDetail(detail)
       setStoryboardData(sb)
       setVideoJobs(jobsRes.jobs)
+      setAutopilotJob(autoRes.job)
       for (const j of jobsRes.jobs) {
         if (j.status === 'completed') {
           completedJobIdsRef.current.add(j.job_id)
@@ -171,11 +183,54 @@ export function App() {
     setBriefCoCreateOpen(false)
     setPromptCoCreateTarget(null)
     setVideoPromptCoCreateShotId(null)
+    setStoryboardRegenOpen(false)
+    setRefPlanOpen(false)
     setKeyframeRecommendInfo(null)
     setVideoJobs([])
+    setAutopilotJob(null)
+    setAutopilotOpen(false)
     completedJobIdsRef.current.clear()
+    lastAutopilotSigRef.current = ''
     loadProjectData(activeSlug)
   }, [authReady, authenticated, activeSlug, loadProjectData])
+
+  const autopilotRunning = autopilotJob?.status === 'running'
+
+  useEffect(() => {
+    if (!authReady || !authenticated || !activeSlug || !autopilotRunning) return
+    let cancelled = false
+    const poll = async () => {
+      try {
+        const { job } = await studioApi.getAutopilotStatus(activeSlug)
+        if (cancelled || !job) return
+        setAutopilotJob(job)
+        const sig = `${job.status}:${job.progress_pct}:${job.stages
+          .map((s) => `${s.status}-${s.done_count}`)
+          .join(',')}`
+        if (sig !== lastAutopilotSigRef.current) {
+          lastAutopilotSigRef.current = sig
+          const [detail, sb, jobsRes] = await Promise.all([
+            studioApi.getProject(activeSlug),
+            studioApi.getStoryboard(activeSlug),
+            studioApi.listVideoJobs(activeSlug).catch(() => ({ jobs: [] as VideoJobState[] })),
+          ])
+          if (!cancelled) {
+            setProjectDetail(detail)
+            setStoryboardData(sb)
+            setVideoJobs(jobsRes.jobs)
+            studioApi.listProjects().then(setProjects).catch(() => undefined)
+          }
+        }
+      } catch {
+        // silent retry on next poll tick
+      }
+    }
+    const timer = window.setInterval(poll, 2000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [authReady, authenticated, activeSlug, autopilotRunning])
 
   const hasActiveVideoJobs = useMemo(
     () => videoJobs.some((j) => j.status === 'queued' || j.status === 'running'),
@@ -462,13 +517,28 @@ export function App() {
     }
   }
 
-  async function handleGenerateStoryboard() {
+  async function handleGenerateStoryboard(opts?: {
+    directorFeedback?: string
+    targetSectionIds?: string[]
+    referenceCurrentStoryboard?: boolean
+    snapBeats?: boolean
+  }) {
     if (!activeSlug) return
     setBannerError(null)
     setBusyAction('generate')
     try {
-      const sb = await studioApi.generateStoryboard(activeSlug, { activate: true, snap_beats: true })
+      const sb = await studioApi.generateStoryboard(activeSlug, {
+        activate: true,
+        snap_beats: opts?.snapBeats ?? true,
+        ...(opts?.directorFeedback ? { director_feedback: opts.directorFeedback } : {}),
+        ...(opts?.targetSectionIds?.length ? { target_section_ids: opts.targetSectionIds } : {}),
+        ...(opts?.referenceCurrentStoryboard !== undefined
+          ? { reference_current_storyboard: opts.referenceCurrentStoryboard }
+          : {}),
+      })
       setStoryboardData(sb)
+      const freshDetail = await studioApi.getProject(activeSlug).catch(() => null)
+      if (freshDetail) setProjectDetail(freshDetail)
       if (sb.resolved_shots.length) {
         setSelectedShotId(sb.resolved_shots[0].id)
       }
@@ -488,6 +558,8 @@ export function App() {
     try {
       const sb = await studioApi.saveStoryboard(activeSlug, { shots, save_as_new: saveAsNew })
       setStoryboardData(sb)
+      const freshDetail = await studioApi.getProject(activeSlug).catch(() => null)
+      if (freshDetail) setProjectDetail(freshDetail)
       setProjects(await studioApi.listProjects())
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err))
@@ -503,6 +575,9 @@ export function App() {
     try {
       const sb = await studioApi.approveStoryboard(activeSlug, approved)
       setStoryboardData(sb)
+      if (sb.project) {
+        setProjectDetail((prev) => (prev ? { ...prev, project: sb.project! } : prev))
+      }
       if (approved && advanceToStep3) {
         setBatchView(false)
         setActiveStep(3)
@@ -511,6 +586,70 @@ export function App() {
       setBannerError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusyAction(null)
+    }
+  }
+
+  async function handleSetStageLock(step: 1 | 2 | 3 | 4, locked: boolean) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction(`stage_lock:${step}`)
+    try {
+      const res = await studioApi.setStageLock(activeSlug, step, {
+        locked,
+        unlock_downstream: true,
+      })
+      setProjectDetail((prev) => (prev ? { ...prev, project: res.project } : prev))
+      setStoryboardData(res.storyboard)
+      if (locked && step < 5) {
+        setBatchView(false)
+        setActiveStep((step + 1) as PipelineStep)
+      }
+      studioApi.listProjects().then(setProjects).catch(() => undefined)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleConfirmAllKeyframes() {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction('confirm_all_kfs')
+    try {
+      const res = await studioApi.confirmAllKeyframes(activeSlug)
+      setStoryboardData(res)
+      studioApi.listProjects().then(setProjects).catch(() => undefined)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleStartAutopilot(config: AutopilotConfig) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction('autopilot_start')
+    try {
+      const res = await studioApi.startAutopilot(activeSlug, config)
+      lastAutopilotSigRef.current = ''
+      setAutopilotJob(res.job)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleCancelAutopilot() {
+    if (!activeSlug) return
+    setBannerError(null)
+    try {
+      const res = await studioApi.cancelAutopilot(activeSlug)
+      if (res.job) setAutopilotJob(res.job)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -685,6 +824,30 @@ export function App() {
         url: candidate.url_or_path,
         thumb_url: candidate.thumb_url,
         source: candidate.source,
+        auto_upscale: true,
+        ...(label?.trim() ? { label: label.trim() } : {}),
+      })
+      setStoryboardData(res)
+      studioApi.listProjects().then(setProjects).catch(() => undefined)
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleSelectGalleryReference(
+    shotId: string,
+    kfId: string,
+    galleryPath: string,
+    label?: string,
+  ) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction(`ref_gal:${kfId}`)
+    try {
+      const res = await studioApi.selectGalleryReferenceForKeyframe(activeSlug, shotId, kfId, {
+        gallery_path: galleryPath,
         auto_upscale: true,
         ...(label?.trim() ? { label: label.trim() } : {}),
       })
@@ -894,6 +1057,8 @@ export function App() {
     try {
       const sb = await studioApi.activateVariant(activeSlug, variantId)
       setStoryboardData(sb)
+      const freshDetail = await studioApi.getProject(activeSlug).catch(() => null)
+      if (freshDetail) setProjectDetail(freshDetail)
       if (sb.resolved_shots.length) {
         setSelectedShotId(sb.resolved_shots[0].id)
       }
@@ -970,6 +1135,8 @@ export function App() {
         activeStep={activeStep}
         activeVariant={storyboardData?.active_variant ?? null}
         storyboardApproved={Boolean(storyboardData?.storyboard?.approved)}
+        stageLocks={projectDetail?.project.stage_locks}
+        autopilotJob={autopilotJob}
         variants={storyboardData?.variants ?? []}
         shots={shots}
         modelsStatus={modelsStatus}
@@ -989,6 +1156,7 @@ export function App() {
         onActivateVariant={handleActivateVariant}
         onOpenDiff={() => setDiffOpen(true)}
         onToggleBatchView={() => setBatchView((v) => !v)}
+        onOpenAutopilot={() => setAutopilotOpen(true)}
         onLogout={handleLogout}
       />
 
@@ -1030,9 +1198,21 @@ export function App() {
         </main>
       ) : (
         <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {/* Upper Viewport: Left Progressive Player + Right Inspector */}
-          <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-12">
-            <div className="min-h-0 lg:col-span-7 xl:col-span-8">
+          {/* Upper Viewport: Left Progressive Player + Right Inspector (3 columns in Step 3) */}
+          <div
+            className={
+              activeStep === 3
+                ? 'grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(300px,3.8fr)_minmax(660px,8.2fr)]'
+                : 'grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-12'
+            }
+          >
+            <div
+              className={
+                activeStep === 3
+                  ? 'min-h-0 overflow-hidden'
+                  : 'min-h-0 lg:col-span-7 xl:col-span-8'
+              }
+            >
               <ProgressivePlayer
                 audioUrl={audioUrl}
                 aspectRatio={projectDetail.project.aspect_ratio}
@@ -1042,6 +1222,7 @@ export function App() {
                 isPlaying={isPlaying}
                 selectedShotId={selectedShotId}
                 activeVideoJob={playerCurrentShotJob}
+                compact={activeStep === 3}
                 audioRef={audioRef}
                 onTimeUpdate={setCurrentTime}
                 onPlayingChange={setIsPlaying}
@@ -1050,7 +1231,13 @@ export function App() {
               />
             </div>
 
-            <div className="min-h-0 lg:col-span-5 xl:col-span-4">
+            <div
+              className={
+                activeStep === 3
+                  ? 'min-h-0 overflow-hidden'
+                  : 'min-h-0 lg:col-span-5 xl:col-span-4'
+              }
+            >
               <InspectorPanel
                 step={activeStep}
                 project={projectDetail.project}
@@ -1059,6 +1246,7 @@ export function App() {
                 music={projectDetail.music}
                 sectionHistory={projectDetail.section_history ?? null}
                 storyboard={storyboardData?.storyboard ?? null}
+                stageLocks={projectDetail.project.stage_locks}
                 shots={shots}
                 selectedShot={selectedShot}
                 validation={storyboardData?.validation ?? null}
@@ -1080,7 +1268,8 @@ export function App() {
                   sectionRefineInfo?.slug === activeSlug ? sectionRefineInfo : null
                 }
                 onDismissRefineInfo={() => setSectionRefineInfo(null)}
-                onGenerateStoryboard={handleGenerateStoryboard}
+                onGenerateStoryboard={() => handleGenerateStoryboard()}
+                onOpenStoryboardRegen={() => setStoryboardRegenOpen(true)}
                 onSaveShots={handleSaveShots}
                 onApproveStoryboard={handleApproveStoryboard}
                 keyframeRecommendInfo={
@@ -1102,6 +1291,8 @@ export function App() {
                 onUploadKeyframeReference={handleUploadKeyframeReference}
                 onSearchKeyframeReferences={handleSearchKeyframeReferences}
                 onSelectWebReference={handleSelectWebReference}
+                onSelectGalleryReference={handleSelectGalleryReference}
+                onOpenRefLibrary={() => setRefPlanOpen(true)}
                 onUpdateKeyframeReference={handleUpdateKeyframeReference}
                 onUpscaleKeyframeReference={handleUpscaleKeyframeReference}
                 onClearKeyframeReference={handleClearKeyframeReference}
@@ -1120,6 +1311,9 @@ export function App() {
                 onUpdateShotVideo={handleUpdateShotVideo}
                 onDeleteShotVideo={handleDeleteShotVideo}
                 onOpenVideoPromptCoCreate={(shotId) => setVideoPromptCoCreateShotId(shotId)}
+                onToggleStageLock={handleSetStageLock}
+                onConfirmAllKeyframes={handleConfirmAllKeyframes}
+                onOpenAutopilot={() => setAutopilotOpen(true)}
               />
             </div>
           </div>
@@ -1230,6 +1424,52 @@ export function App() {
           />
         )
       })()}
+
+      {activeSlug && projectDetail && storyboardRegenOpen ? (
+        <StoryboardRegenModal
+          open={storyboardRegenOpen}
+          slug={activeSlug}
+          music={projectDetail.music}
+          shots={shots}
+          validation={storyboardData?.validation ?? null}
+          running={busyAction === 'generate'}
+          onClose={() => setStoryboardRegenOpen(false)}
+          onConfirmGenerate={async (opts) => {
+            await handleGenerateStoryboard(opts)
+          }}
+        />
+      ) : null}
+
+      {activeSlug && projectDetail && refPlanOpen ? (
+        <ReferenceLibraryModal
+          open={refPlanOpen}
+          slug={activeSlug}
+          shots={shots}
+          initialShotId={selectedShotId}
+          onClose={() => setRefPlanOpen(false)}
+          onStoryboardSynced={(sb) => setStoryboardData(sb)}
+          onSelectShot={(shotId) => setSelectedShotId(shotId)}
+        />
+      ) : null}
+
+      {activeSlug && projectDetail && (
+        <AutopilotModal
+          open={autopilotOpen}
+          projectTitle={projectDetail.project.title}
+          hasAudio={Boolean(projectDetail.project.audio_file)}
+          stageLocks={projectDetail.project.stage_locks}
+          job={autopilotJob}
+          starting={busyAction === 'autopilot_start'}
+          onClose={() => setAutopilotOpen(false)}
+          onStart={handleStartAutopilot}
+          onCancel={handleCancelAutopilot}
+          onGoToStep={(step) => {
+            setAutopilotOpen(false)
+            setBatchView(false)
+            setActiveStep(step)
+          }}
+        />
+      )}
 
       <ProjectManagerModal
         open={manageOpen}

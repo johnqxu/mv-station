@@ -8,9 +8,12 @@ import httpx
 from mv_studio.config import Settings, get_settings
 from mv_studio.core.watcher import ProjectWatcherHub
 from mv_studio.core.workspace import WorkspaceManager
+from mv_studio.providers.autopilot import AutopilotJobManager
 from mv_studio.providers.base import ImageGenProvider, LLMProvider, VideoGenProvider
+from mv_studio.providers.video_exporter import ExportJobManager
 from mv_studio.providers.image_h3 import H3ImageProvider
 from mv_studio.providers.llm_openai import OpenAICompatibleLLMProvider
+from mv_studio.providers.ref_gallery import LocalGalleryProvider
 from mv_studio.providers.ref_search import WebRefSearchProvider
 from mv_studio.providers.upscaler import LocalImageUpscaler
 from mv_studio.providers.video_generator import VideoJobManager
@@ -74,6 +77,16 @@ def get_upscaler(request: Request) -> LocalImageUpscaler:
     return LocalImageUpscaler()
 
 
+def get_gallery_provider(
+    request: Request,
+    settings: Settings = Depends(get_app_settings),
+) -> LocalGalleryProvider:
+    injected = getattr(request.app.state, "gallery_provider", None)
+    if injected is not None:
+        return injected
+    return LocalGalleryProvider(settings.resolved_ref_gallery_dir)
+
+
 def get_video_provider(
     request: Request,
     settings: Settings = Depends(get_app_settings),
@@ -94,6 +107,24 @@ def get_video_jobs(request: Request) -> VideoJobManager:
     provider = injected_provider or H3VideoProvider(base_url=get_app_settings(request).h3_video_url)
     mgr = VideoJobManager(get_workspace(request), provider)
     request.app.state.video_jobs = mgr
+    return mgr
+
+
+def get_autopilot_jobs(request: Request) -> AutopilotJobManager:
+    existing = getattr(request.app.state, "autopilot_jobs", None)
+    if existing is not None:
+        return existing
+    mgr = AutopilotJobManager(get_workspace(request))
+    request.app.state.autopilot_jobs = mgr
+    return mgr
+
+
+def get_export_jobs(request: Request) -> ExportJobManager:
+    existing = getattr(request.app.state, "export_jobs", None)
+    if existing is not None:
+        return existing
+    mgr = ExportJobManager(get_workspace(request))
+    request.app.state.export_jobs = mgr
     return mgr
 
 

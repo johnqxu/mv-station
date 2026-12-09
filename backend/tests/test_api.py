@@ -49,6 +49,19 @@ class _FakeApiLLM:
                     "quick_replies": ["进一步细化色板"],
                 }
             )
+        if schema.__name__ == "StoryboardCoCreateLLMOutput":
+            return schema.model_validate(
+                {
+                    "reply": "建议只针对 chorus_1 重写并加强航拍冲击力。",
+                    "plan_patch": {
+                        "director_feedback": "加强副歌俯冲航拍与金属特写",
+                        "scope": "sections",
+                        "target_section_ids": ["sec_2"],
+                        "pacing_note": "高潮加快切镜",
+                    },
+                    "quick_replies": ["确认方案"],
+                }
+            )
         return schema.model_validate(
             {
                 "summary": "AI 已确认并校正为前奏、主歌、副歌三段。",
@@ -384,3 +397,56 @@ def test_storyboard_approve_workflow(tmp_workspace, synthetic_song_wav: Path):
         assert revoke_res.status_code == 200
         assert revoke_res.json()["storyboard"]["approved"] is False
         assert revoke_res.json()["storyboard"]["approved_at"] is None
+
+
+def test_storyboard_cocreate_and_targeted_regen_api(tmp_workspace, synthetic_song_wav: Path):
+    settings, _ws = tmp_workspace
+    app = create_app(settings)
+    app.state.llm_provider = _FakeApiLLM()
+
+    with TestClient(app) as client:
+        with synthetic_song_wav.open("rb") as f:
+            create_res = client.post(
+                "/api/projects",
+                data={"title": "CoCreate API MV", "mode": "visual_impact", "lyrics_text": "[00:01.00]第一句歌词"},
+                files={"audio": ("song.wav", f, "audio/wav")},
+            )
+        assert create_res.status_code == 200
+        slug = create_res.json()["project"]["slug"]
+
+        assert client.post(f"/api/projects/{slug}/analyze").status_code == 200
+        init_gen = client.post(f"/api/projects/{slug}/storyboard/generate", json={})
+        assert init_gen.status_code == 200
+
+        init_sess = client.get(f"/api/projects/{slug}/storyboard/cocreate")
+        assert init_sess.status_code == 200
+        assert init_sess.json()["messages"] == []
+
+        turn_res = client.post(
+            f"/api/projects/{slug}/storyboard/cocreate",
+            json={"message": "我觉得副歌不够燃，想和千问商量一下怎么重跑"},
+        )
+        assert turn_res.status_code == 200
+        body = turn_res.json()
+        assert body["draft_scope"] == "sections"
+        assert "sec_2" in body["draft_target_section_ids"]
+        assert "加强副歌俯冲航拍" in body["draft_director_feedback"]
+
+        # Trigger partial-section regenerate through API
+        regen_res = client.post(
+            f"/api/projects/{slug}/storyboard/generate",
+            json={
+                "activate": True,
+                "snap_beats": True,
+                "director_feedback": body["draft_director_feedback"],
+                "target_section_ids": ["sec_2"],
+                "reference_current_storyboard": True,
+            },
+        )
+        assert regen_res.status_code == 200
+        assert len(regen_res.json()["storyboard"]["shots"]) >= 2
+
+        clear_res = client.delete(f"/api/projects/{slug}/storyboard/cocreate")
+        assert clear_res.status_code == 200
+        assert clear_res.json()["messages"] == []
+        assert clear_res.json()["draft_scope"] == "all"

@@ -233,6 +233,23 @@ class ModeConfig(BaseModel):
     prompt_guidance: str = ""
 
 
+class StageLockInfo(BaseModel):
+    """Per-stage confirmation and lock state persisted inside project.json."""
+
+    locked: bool = False
+    locked_at: str | None = None
+    locked_by: Literal["director", "autopilot"] | None = None
+
+
+class StageLocks(BaseModel):
+    """Gate locks for pipeline steps 1..4 (Step 5 reads Step 4 lock)."""
+
+    step1: StageLockInfo = Field(default_factory=StageLockInfo)
+    step2: StageLockInfo = Field(default_factory=StageLockInfo)
+    step3: StageLockInfo = Field(default_factory=StageLockInfo)
+    step4: StageLockInfo = Field(default_factory=StageLockInfo)
+
+
 class ProjectConfig(BaseModel):
     """Project manifest persisted as project.json."""
 
@@ -247,6 +264,7 @@ class ProjectConfig(BaseModel):
     active_variant: str | None = None
     aspect_ratio: Literal["16:9", "9:16"] = "16:9"
     archived: bool = False
+    stage_locks: StageLocks = Field(default_factory=StageLocks)
     providers: dict[str, str] = Field(
         default_factory=lambda: {
             "llm": "qwen4_omlx",

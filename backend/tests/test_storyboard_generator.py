@@ -2,11 +2,14 @@
 
 import asyncio
 import json
+import os
+import time
 from typing import Any
 
 from mv_studio.providers.llm_openai import OpenAICompatibleLLMProvider
 from mv_studio.providers.storyboard_generator import (
     _group_sections_into_chunks,
+    cocreate_storyboard_regen_turn,
     generate_storyboard_with_llm,
 )
 from mv_studio.schemas import (
@@ -424,3 +427,439 @@ def test_storyboard_no_protagonist_forces_use_character_anchor_false(tmp_workspa
     assert "旧残留主角描述" not in captured_prompts[0]
     assert "无主角模式" in captured_prompts[0]
     assert all(not kf.use_character_anchor for s in doc.shots for kf in s.keyframes)
+
+
+def test_partial_section_regeneration_preserves_untouched_shots_and_assets(tmp_workspace):
+    _settings, ws = tmp_workspace
+    ws.create_project(
+        title="Partial Regen MV",
+        slug="partial-regen",
+        mode="visual_impact",
+        brief=BriefConfig(theme="深海护航编队", visual_style="冷峻航拍与金属特写"),
+    )
+    music = MusicStructure(
+        audio_path="audio/song.wav",
+        duration_s=16.0,
+        bpm=120.0,
+        beats=[round(i * 0.5, 2) for i in range(33)],
+        sections=[
+            MusicSection(id="sec_1", label="intro", start_s=0.0, end_s=8.0, avg_energy=0.3, peak_energy=0.5),
+            MusicSection(id="sec_2", label="chorus_1", start_s=8.0, end_s=16.0, avg_energy=0.85, peak_energy=0.95),
+        ],
+    )
+    ws.save_music_structure("partial-regen", music)
+
+    # Create real asset files on disk so L2/L3 protection counts & references remain intact
+    pdir = ws.project_dir("partial-regen")
+    (pdir / "keyframes").mkdir(parents=True, exist_ok=True)
+    (pdir / "videos").mkdir(parents=True, exist_ok=True)
+    (pdir / "keyframes/shot_001_k1.png").write_bytes(b"fake-png")
+    (pdir / "videos/shot_001.mp4").write_bytes(b"fake-mp4")
+
+    preserved_shot = Shot.model_validate(
+        {
+            "id": "shot_001",
+            "index": 1,
+            "section_id": "sec_1",
+            "start_s": 0.0,
+            "end_s": 8.0,
+            "visual_desc": "保留的第一段清晨军港雷达画面",
+            "shot_size": "wide",
+            "camera_move": "slow_push_in",
+            "keyframes": [
+                {
+                    "role": "first_frame",
+                    "desc": "清晨军港甲板",
+                    "selected_keyframe": "keyframes/shot_001_k1.png",
+                    "image_confirmed": True,
+                }
+            ],
+            "video": {
+                "aligned_mp4": "videos/shot_001.mp4",
+                "status": "done",
+            },
+        }
+    )
+    old_sec2_shot = Shot.model_validate(
+        {
+            "id": "shot_002",
+            "index": 2,
+            "section_id": "sec_2",
+            "start_s": 8.0,
+            "end_s": 16.0,
+            "visual_desc": "旧副歌平淡远景",
+        }
+    )
+    ws.save_variant(
+        "partial-regen",
+        StoryboardDocument(
+            project_slug="partial-regen",
+            variant_id="base_v1",
+            shots=[preserved_shot, old_sec2_shot],
+        ),
+        activate=True,
+    )
+
+    captured_prompts: list[str] = []
+
+    class _PartialRegenLLM:
+        default_model = "fake-partial-regen"
+
+        async def complete_json(self, system_prompt, user_prompt, schema, images=None, model=None, **kwargs):
+            captured_prompts.append(user_prompt)
+            return schema.model_validate(
+                {
+                    "notes": "重写副歌段落",
+                    "shots": [
+                        {
+                            "section_id": "sec_2",
+                            "start_s": 8.0,
+                            "end_s": 12.0,
+                            "visual_desc": "极速俯冲航拍驱逐舰编队劈开白浪",
+                            "shot_size": "extreme_wide",
+                            "camera_move": "fast_push_in",
+                            "keyframes": [{"role": "first_frame", "desc": "编队俯冲劈浪"}],
+                        },
+                        {
+                            "section_id": "sec_2",
+                            "start_s": 12.0,
+                            "end_s": 16.0,
+                            "visual_desc": "舰炮仰拍金属炮管逆光快切",
+                            "shot_size": "close_up",
+                            "camera_move": "tilt_up",
+                            "keyframes": [{"role": "first_frame", "desc": "炮管逆光特写"}],
+                        },
+                    ],
+                }
+            )
+
+    doc = asyncio.run(
+        generate_storyboard_with_llm(
+            ws,
+            _PartialRegenLLM(),
+            "partial-regen",
+            director_feedback="副歌节奏拉快并改成高燃俯冲航拍",
+            target_section_ids=["sec_2"],
+            reference_current_storyboard=True,
+        )
+    )
+
+    assert len(captured_prompts) == 1
+    assert "副歌节奏拉快并改成高燃俯冲航拍" in captured_prompts[0]
+    assert "旧副歌平淡远景" in captured_prompts[0]
+    assert len(doc.shots) == 3
+
+    # Untouched sec_1 shot keeps its ID, description, keyframe selection/confirmation, and video!
+    first = doc.shots[0]
+    assert first.id == "shot_001"
+    assert first.index == 1
+    assert first.visual_desc == "保留的第一段清晨军港雷达画面"
+    assert first.keyframes[0].selected_keyframe == "keyframes/shot_001_k1.png"
+    assert first.keyframes[0].image_confirmed is True
+    assert first.video.aligned_mp4 == "videos/shot_001.mp4"
+
+    # Regenerated sec_2 shots receive non-colliding IDs, sorted timestamps covering 8..16
+    assert doc.shots[1].id != "shot_001"
+    assert doc.shots[2].id != "shot_001"
+    assert doc.shots[1].id != doc.shots[2].id
+    assert doc.shots[1].index == 2
+    assert doc.shots[2].index == 3
+    assert doc.shots[1].start_s == 8.0
+    assert doc.shots[2].end_s == 16.0
+
+
+def test_storyboard_cocreate_turn_empty_patch_rescue_and_persistence(tmp_workspace):
+    _settings, ws = tmp_workspace
+    ws.create_project(title="CoCreate SB", slug="cocreate-sb", mode="visual_impact")
+    music = MusicStructure(
+        audio_path="audio/song.wav",
+        duration_s=20.0,
+        bpm=120.0,
+        beats=[round(i * 0.5, 2) for i in range(41)],
+        sections=[
+            MusicSection(id="sec_1", label="intro", start_s=0.0, end_s=10.0, avg_energy=0.3, peak_energy=0.4),
+            MusicSection(id="sec_2", label="chorus_1", start_s=10.0, end_s=20.0, avg_energy=0.85, peak_energy=0.95),
+        ],
+    )
+    ws.save_music_structure("cocreate-sb", music)
+
+    class _RescueCoCreateLLM:
+        default_model = "fake-qwen4-sb"
+
+        def __init__(self) -> None:
+            self.turn = 0
+
+        async def complete_json(self, system_prompt, user_prompt, schema, images=None, model=None, **kwargs):
+            self.turn += 1
+            if schema.__name__ == "StoryboardCoCreateLLMOutput":
+                if self.turn == 1:
+                    # Simulate model replying conversationally with an empty patch -> triggers rescue extractor
+                    return schema.model_validate(
+                        {
+                            "reply": "建议只重做副歌 sec_2，保留前面已做好的前奏；副歌加入俯冲航拍并加快切镜。",
+                            "storyboard_patch": {},
+                            "quick_replies": ["好，只重做副歌 sec_2"],
+                        }
+                    )
+                return schema.model_validate(
+                    {
+                        "reply": "已进一步补充夜雨霓虹光影指令，可直接点击右侧确认重生成。",
+                        "storyboard_patch": {
+                            "director_feedback": "只重做副歌：夜雨甲板霓虹反射 + 俯冲航拍快切",
+                            "scope": "sections",
+                            "target_section_ids": ["sec_2"],
+                            "pacing_note": "踩鼓点 1.8~2.4s 快速切镜",
+                        },
+                        "quick_replies": [],
+                    }
+                )
+            # Second call in turn 1 is _extract_storyboard_plan_patch_from_reply
+            return schema.model_validate(
+                {
+                    "scope": "sections",
+                    "target_section_ids": ["sec_2"],
+                    "director_feedback": "保留前奏，副歌加入俯冲航拍并加快切镜",
+                    "pacing_note": "副歌快切",
+                }
+            )
+
+    llm = _RescueCoCreateLLM()
+    sess1, msg1, updated1, _model1 = asyncio.run(
+        cocreate_storyboard_regen_turn(
+            ws,
+            llm,
+            "cocreate-sb",
+            "前奏别动，副歌想更有冲击力",
+        )
+    )
+    assert "sec_2" in sess1.draft_target_section_ids
+    assert sess1.draft_scope == "sections"
+    assert "俯冲航拍" in sess1.draft_director_feedback
+    assert "director_feedback" in updated1
+    assert msg1.role == "assistant"
+
+    sess2, _msg2, updated2, _model2 = asyncio.run(
+        cocreate_storyboard_regen_turn(
+            ws,
+            llm,
+            "cocreate-sb",
+            "加上夜雨霓虹反射质感",
+            current_director_feedback=sess1.draft_director_feedback,
+            current_scope=sess1.draft_scope,
+            current_target_section_ids=sess1.draft_target_section_ids,
+        )
+    )
+    assert "夜雨甲板霓虹反射" in sess2.draft_director_feedback
+    assert "director_feedback" in updated2
+    history_path = ws.project_dir("cocreate-sb") / "script" / "storyboard_cocreate_history.json"
+    assert history_path.is_file()
+
+    cleared = ws.clear_storyboard_cocreate("cocreate-sb")
+    assert cleared.messages == []
+    assert cleared.draft_scope == "all"
+    assert cleared.draft_target_section_ids == []
+
+
+def test_storyboard_prompt_prioritizes_brief_markdown_and_suppresses_conflicting_defaults(tmp_workspace):
+    _settings, ws = tmp_workspace
+    ws.create_project(
+        title="Material Authority MV",
+        slug="material-auth",
+        mode="visual_impact",
+        brief=BriefConfig(
+            no_protagonist=True,
+            theme="平时与战时同轴对比蒙太奇",
+            visual_style="ARRI大画幅胶片颗粒；材质肌理只写正常使用痕迹，明确不写锈蚀",
+            color_palette="主色钢青灰与军绿迷彩；禁止暖黄滤镜统一全片",
+            custom_notes="前奏固定机位三脚架不动，严禁使用运动镜头抢戏",
+        ),
+    )
+    music = MusicStructure(
+        audio_path="audio/song.wav",
+        duration_s=16.0,
+        bpm=120.0,
+        beats=[round(i * 0.5, 2) for i in range(33)],
+        sections=[
+            MusicSection(id="sec_1", label="intro", start_s=0.0, end_s=8.0, avg_energy=0.3, peak_energy=0.4),
+            MusicSection(id="sec_2", label="chorus_1", start_s=8.0, end_s=16.0, avg_energy=0.85, peak_energy=0.95),
+        ],
+    )
+    ws.save_music_structure("material-auth", music)
+    ws.save_variant(
+        "material-auth",
+        StoryboardDocument(
+            project_slug="material-auth",
+            variant_id="old_v1",
+            shots=[
+                Shot.model_validate(
+                    {
+                        "id": "shot_001",
+                        "index": 1,
+                        "section_id": "sec_1",
+                        "start_s": 0.0,
+                        "end_s": 16.0,
+                        "visual_desc": "旧分镜：舰体钢青灰盐雾腐蚀斑驳锈迹质感",
+                    }
+                )
+            ],
+        ),
+        activate=True,
+    )
+
+    captured_user_prompts: list[str] = []
+    captured_sys_prompts: list[str] = []
+
+    class _CaptureLLM:
+        default_model = "fake-capture"
+
+        async def complete_json(self, system_prompt, user_prompt, schema, images=None, model=None, **kwargs):
+            captured_sys_prompts.append(system_prompt)
+            captured_user_prompts.append(user_prompt)
+            return schema.model_validate(
+                {
+                    "notes": "按最新材质规则重绘",
+                    "shots": [
+                        {
+                            "section_id": "sec_1",
+                            "start_s": 0.0,
+                            "end_s": 8.0,
+                            "visual_desc": "全景，固定机位拍摄哨位手电光束穿透冷蓝晨雾，漆面磨出亮层",
+                            "shot_size": "wide",
+                            "camera_move": "static",
+                            "keyframes": [{"role": "first_frame", "desc": "冷蓝晨雾中哨位亮层细节"}],
+                        },
+                        {
+                            "section_id": "sec_2",
+                            "start_s": 8.0,
+                            "end_s": 16.0,
+                            "visual_desc": "特写，炮口内壁烧灼发暗与握把漆面磨亮交替呈现硬光高反差",
+                            "shot_size": "close_up",
+                            "camera_move": "fast_push_in",
+                            "keyframes": [{"role": "first_frame", "desc": "炮口烧灼纹理微距"}],
+                        },
+                    ],
+                }
+            )
+
+    # 1. With reference_current_storyboard=False: old shots omitted entirely
+    asyncio.run(
+        generate_storyboard_with_llm(
+            ws,
+            _CaptureLLM(),
+            "material-auth",
+            reference_current_storyboard=False,
+        )
+    )
+    p1 = captured_user_prompts[-1]
+    assert "### 导演创作简报" in p1
+    assert p1.index("### 导演创作简报") < p1.index("### 当前 MV 模式")
+    assert "材质肌理只写正常使用痕迹，明确不写锈蚀" in p1
+    assert "禁止暖黄滤镜统一全片" in p1
+    assert "前奏固定机位三脚架不动" in p1
+    assert "湿润霓虹冷暖对撞" not in p1
+    assert "旧分镜：舰体钢青灰盐雾腐蚀斑驳锈迹质感" not in p1
+    assert "以「导演创作简报」为最高创作权威" in captured_sys_prompts[-1]
+
+    # 2. With reference_current_storyboard=True: conflict rewrite warning is included
+    asyncio.run(
+        generate_storyboard_with_llm(
+            ws,
+            _CaptureLLM(),
+            "material-auth",
+            reference_current_storyboard=True,
+        )
+    )
+    p2 = captured_user_prompts[-1]
+    assert "旧分镜：舰体钢青灰盐雾腐蚀斑驳锈迹质感" in p2
+    assert "严禁照抄，必须按最新简报彻底重写" in p2
+
+
+def test_storyboard_cocreate_sees_latest_brief_and_flags_stale_session(tmp_workspace):
+    _settings, ws = tmp_workspace
+    ws.create_project(
+        title="Freshness Test",
+        slug="fresh-sb",
+        mode="visual_impact",
+        brief=BriefConfig(
+            no_protagonist=True,
+            visual_style="ARRI胶片质感，只写正常使用痕迹，禁写锈蚀",
+            color_palette="钢青灰与冷蓝探照灯体积光",
+            custom_notes="前奏固定机位禁止推拉",
+        ),
+    )
+    music = MusicStructure(
+        audio_path="audio/song.wav",
+        duration_s=12.0,
+        bpm=120.0,
+        beats=[round(i * 0.5, 2) for i in range(25)],
+        sections=[MusicSection(id="sec_1", label="intro", start_s=0.0, end_s=12.0, avg_energy=0.3, peak_energy=0.4)],
+    )
+    ws.save_music_structure("fresh-sb", music)
+    ws.save_variant(
+        "fresh-sb",
+        StoryboardDocument(
+            project_slug="fresh-sb",
+            variant_id="v1",
+            shots=[
+                Shot.model_validate(
+                    {
+                        "id": "shot_001",
+                        "index": 1,
+                        "section_id": "sec_1",
+                        "start_s": 0.0,
+                        "end_s": 12.0,
+                        "visual_desc": "全景，舰体盐雾腐蚀斑驳纹理",
+                    }
+                )
+            ],
+        ),
+        activate=True,
+    )
+
+    pdir = ws.project_dir("fresh-sb")
+    now = time.time()
+    # Set storyboard & session back by 120s, brief.yaml to current time
+    os.utime(pdir / "script" / "active.json", (now - 120, now - 120))
+    os.utime(pdir / "brief.yaml", (now, now))
+
+    captured_sys: list[str] = []
+
+    class _CoCreateCaptureLLM:
+        default_model = "fake-qwen4-ctx"
+
+        async def complete_json(self, system_prompt, user_prompt, schema, images=None, model=None, **kwargs):
+            captured_sys.append(system_prompt)
+            return schema.model_validate(
+                {
+                    "reply": "已对比最新简报，建议去除旧版盐雾腐蚀写法。",
+                    "plan_patch": {
+                        "director_feedback": "按最新简报去掉盐雾腐蚀描写并改为漆面磨亮使用痕迹",
+                        "scope": "all",
+                    },
+                    "quick_replies": ["按此方案重跑整首"],
+                }
+            )
+
+    pre_sess = ws.load_storyboard_cocreate("fresh-sb")
+    assert pre_sess.brief_newer_than_storyboard is True
+    assert pre_sess.brief_newer_than_session is False  # no session file yet
+
+    sess, _msg, _updated, _model = asyncio.run(
+        cocreate_storyboard_regen_turn(
+            ws,
+            _CoCreateCaptureLLM(),
+            "fresh-sb",
+            "为什么旧分镜还是有腐蚀写法？",
+        )
+    )
+    assert "ARRI胶片质感，只写正常使用痕迹，禁写锈蚀" in captured_sys[0]
+    assert "钢青灰与冷蓝探照灯体积光" in captured_sys[0]
+    assert "前奏固定机位禁止推拉" in captured_sys[0]
+    assert '"brief_newer_than_storyboard": true' in captured_sys[0]
+    assert sess.brief_newer_than_session is False
+
+    # Now simulate user editing brief.yaml AFTER the co-create session was saved
+    os.utime(pdir / "brief.yaml", (now + 300, now + 300))
+    stale_sess = ws.load_storyboard_cocreate("fresh-sb")
+    assert stale_sess.brief_newer_than_session is True
+    assert stale_sess.brief_newer_than_storyboard is True

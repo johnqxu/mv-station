@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 import yaml
 
 from mv_studio.config import Settings
@@ -21,8 +21,12 @@ from mv_studio.schemas import (
     ProjectConfig,
     ProjectSummary,
     PromptCoCreateSession,
+    ReferencePlanDocument,
     SectionHistory,
     SectionSnapshot,
+    StageLockInfo,
+    StageLocks,
+    StoryboardCoCreateSession,
     StoryboardDocument,
     VideoPromptCoCreateSession,
 )
@@ -32,6 +36,24 @@ VALID_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _file_mtime_utc_iso(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _parse_iso_utc(value: str | None) -> datetime | None:
+    if not value or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def slugify(text: str) -> str:
@@ -236,6 +258,26 @@ class WorkspaceManager:
             return tpl_prompt.read_text(encoding="utf-8")
         return "你是 AI 动态电影摄影指导，请与导演协作优化运镜提示词并输出 VideoPromptCoCreateLLMOutput JSON。"
 
+    def get_storyboard_cocreate_system_prompt(self) -> str:
+        """Load system prompt for Step 2 interactive storyboard re-run planning."""
+        skill_rules = self.skills_dir / "storyboard_cocreate" / "rules.md"
+        if skill_rules.is_file():
+            return skill_rules.read_text(encoding="utf-8")
+        tpl_prompt = self.settings.templates_dir / "prompts" / "storyboard_cocreate_system.md"
+        if tpl_prompt.is_file():
+            return tpl_prompt.read_text(encoding="utf-8")
+        return "你是资深 MV 导演与分镜策划搭档，请与导演共创分镜重跑方案并输出 StoryboardCoCreateLLMOutput JSON。"
+
+    def get_ref_recommend_system_prompt(self) -> str:
+        """Load system prompt for Qwen4 project reference recommendation."""
+        skill_rules = self.skills_dir / "ref_recommend" / "rules.md"
+        if skill_rules.is_file():
+            return skill_rules.read_text(encoding="utf-8")
+        tpl_prompt = self.settings.templates_dir / "prompts" / "ref_recommend_system.md"
+        if tpl_prompt.is_file():
+            return tpl_prompt.read_text(encoding="utf-8")
+        return "你是 MV 参考图需求策划师，请输出严格合法的 ShotRefPlanChunkOutput JSON。"
+
     def list_examples(self, mode_id: str | None = None, limit: int = 3) -> list[dict[str, Any]]:
         self.ensure_initialized()
         examples: list[dict[str, Any]] = []
@@ -370,6 +412,87 @@ class WorkspaceManager:
         self.save_project_config(cfg)
         return cfg
 
+    def sync_project_stage_locks(
+        self,
+        slug: str,
+        cfg: ProjectConfig | None = None,
+        persist: bool = False,
+    ) -> ProjectConfig:
+        """Keep stage_locks.step2 synchronized with legacy storyboard.approved."""
+        target_cfg = cfg or self.get_project(slug)
+        doc = self.load_active_storyboard(slug)
+        changed = False
+        if doc is not None and doc.approved and not target_cfg.stage_locks.step2.locked:
+            target_cfg.stage_locks.step2 = StageLockInfo(
+                locked=True,
+                locked_at=doc.approved_at or utc_now_iso(),
+                locked_by="director",
+            )
+            if not target_cfg.stage_locks.step1.locked and self.load_music_structure(slug) is not None:
+                target_cfg.stage_locks.step1 = StageLockInfo(
+                    locked=True,
+                    locked_at=doc.approved_at or utc_now_iso(),
+                    locked_by="director",
+                )
+            changed = True
+        elif (doc is None or not doc.approved) and target_cfg.stage_locks.step2.locked:
+            target_cfg.stage_locks.step2 = StageLockInfo()
+            target_cfg.stage_locks.step3 = StageLockInfo()
+            target_cfg.stage_locks.step4 = StageLockInfo()
+            changed = True
+        if changed and persist:
+            self.save_project_config(target_cfg)
+        return target_cfg
+
+    def set_stage_lock(
+        self,
+        slug: str,
+        step: Literal[1, 2, 3, 4],
+        locked: bool,
+        locked_by: Literal["director", "autopilot"] = "director",
+        unlock_downstream: bool = True,
+    ) -> tuple[ProjectConfig, StoryboardDocument | None]:
+        """Set stage lock state and keep downstream gates & storyboard.approved in sync."""
+        cfg = self.sync_project_stage_locks(slug)
+        doc = self.load_active_storyboard(slug)
+        now = utc_now_iso()
+        locks = cfg.stage_locks
+
+        def _set(step_num: int, is_locked: bool) -> None:
+            attr = f"step{step_num}"
+            if is_locked:
+                setattr(
+                    locks,
+                    attr,
+                    StageLockInfo(locked=True, locked_at=now, locked_by=locked_by),
+                )
+            else:
+                setattr(locks, attr, StageLockInfo())
+
+        if locked:
+            _set(step, True)
+            if step == 2 and doc is not None:
+                doc.approved = True
+                doc.approved_at = now
+                self.save_variant(slug, doc, activate=True)
+                cfg = self.get_project(slug)
+                cfg.stage_locks.step2 = StageLockInfo(locked=True, locked_at=now, locked_by=locked_by)
+        else:
+            _set(step, False)
+            if unlock_downstream:
+                for later in range(step + 1, 5):
+                    _set(later, False)
+            if step <= 2 and doc is not None and (step == 2 or unlock_downstream):
+                if doc.approved or doc.approved_at is not None:
+                    doc.approved = False
+                    doc.approved_at = None
+                    self.save_variant(slug, doc, activate=True)
+                    cfg = self.get_project(slug)
+                    cfg.stage_locks = locks
+
+        self.save_project_config(cfg)
+        return cfg, doc
+
     def delete_project(self, slug: str) -> None:
         pdir = self.project_dir(slug)
         if not pdir.exists():
@@ -475,6 +598,69 @@ class WorkspaceManager:
         if path.is_file():
             path.unlink()
         return VideoPromptCoCreateSession(shot_id=clean_id)
+
+    def load_storyboard_cocreate(self, slug: str) -> StoryboardCoCreateSession:
+        pdir = self.project_dir(slug)
+        path = pdir / "script" / "storyboard_cocreate_history.json"
+        if path.is_file():
+            session = StoryboardCoCreateSession.model_validate_json(path.read_text(encoding="utf-8"))
+        else:
+            session = StoryboardCoCreateSession()
+
+        brief_ts = _file_mtime_utc_iso(pdir / "brief.yaml")
+        sb_ts = _file_mtime_utc_iso(pdir / "script" / "active.json")
+        brief_dt = _parse_iso_utc(brief_ts)
+        sb_dt = _parse_iso_utc(sb_ts)
+        sess_dt = _parse_iso_utc(session.updated_at)
+
+        session.brief_updated_at = brief_ts
+        session.storyboard_updated_at = sb_ts
+        session.brief_newer_than_session = bool(
+            brief_dt and sess_dt and (brief_dt - sess_dt).total_seconds() > 1.0
+        )
+        session.brief_newer_than_storyboard = bool(
+            brief_dt and sb_dt and (brief_dt - sb_dt).total_seconds() > 1.0
+        )
+        return session
+
+    def save_storyboard_cocreate(
+        self,
+        slug: str,
+        session: StoryboardCoCreateSession,
+    ) -> StoryboardCoCreateSession:
+        pdir = self.project_dir(slug)
+        path = pdir / "script" / "storyboard_cocreate_history.json"
+        payload = session.model_dump_json(
+            indent=2,
+            exclude={
+                "brief_updated_at",
+                "storyboard_updated_at",
+                "brief_newer_than_session",
+                "brief_newer_than_storyboard",
+            },
+        )
+        atomic_write_text(path, payload)
+        return session
+
+    def clear_storyboard_cocreate(self, slug: str) -> StoryboardCoCreateSession:
+        pdir = self.project_dir(slug)
+        path = pdir / "script" / "storyboard_cocreate_history.json"
+        if path.is_file():
+            path.unlink()
+        return StoryboardCoCreateSession()
+
+    def load_reference_plan(self, slug: str) -> ReferencePlanDocument | None:
+        pdir = self.project_dir(slug)
+        path = pdir / "refs" / "ref_plan.json"
+        if not path.is_file():
+            return None
+        return ReferencePlanDocument.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def save_reference_plan(self, slug: str, plan: ReferencePlanDocument) -> ReferencePlanDocument:
+        pdir = self.project_dir(slug)
+        path = pdir / "refs" / "ref_plan.json"
+        atomic_write_text(path, plan.model_dump_json(indent=2))
+        return plan
 
     def load_lyrics_text(self, slug: str) -> str | None:
         cfg = self.get_project(slug)
@@ -694,6 +880,16 @@ class WorkspaceManager:
             atomic_write_text(pdir / "script" / "active.json", payload)
             cfg = self.get_project(slug)
             cfg.active_variant = clean_id
+            if doc.approved and not cfg.stage_locks.step2.locked:
+                cfg.stage_locks.step2 = StageLockInfo(
+                    locked=True,
+                    locked_at=doc.approved_at or utc_now_iso(),
+                    locked_by="director",
+                )
+            elif not doc.approved and cfg.stage_locks.step2.locked:
+                cfg.stage_locks.step2 = StageLockInfo()
+                cfg.stage_locks.step3 = StageLockInfo()
+                cfg.stage_locks.step4 = StageLockInfo()
             self.save_project_config(cfg)
         return doc
 
@@ -703,6 +899,16 @@ class WorkspaceManager:
         atomic_write_text(pdir / "script" / "active.json", doc.model_dump_json(indent=2))
         cfg = self.get_project(slug)
         cfg.active_variant = doc.variant_id
+        if doc.approved and not cfg.stage_locks.step2.locked:
+            cfg.stage_locks.step2 = StageLockInfo(
+                locked=True,
+                locked_at=doc.approved_at or utc_now_iso(),
+                locked_by="director",
+            )
+        elif not doc.approved and cfg.stage_locks.step2.locked:
+            cfg.stage_locks.step2 = StageLockInfo()
+            cfg.stage_locks.step3 = StageLockInfo()
+            cfg.stage_locks.step4 = StageLockInfo()
         self.save_project_config(cfg)
         return doc
 

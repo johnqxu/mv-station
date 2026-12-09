@@ -1,22 +1,22 @@
 import { useEffect, useState } from 'react'
 import {
   AlertTriangle,
-  ArrowRight,
   CheckCircle2,
-  Combine,
+  ChevronLeft,
+  ChevronRight,
   Cpu,
   Crosshair,
+  Database,
   Edit3,
   History,
-  Magnet,
+  Lock,
   Plus,
   RefreshCw,
-  RotateCcw,
   Save,
   Scissors,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
-  Undo2,
   X,
 } from 'lucide-react'
 import type {
@@ -33,22 +33,28 @@ import type {
   ResolvedShot,
   SectionHistory,
   Shot,
+  StageLocks,
   StoryboardDocument,
   TransitionType,
   ValidationReport,
   VideoJobState,
   VideoQualityPreset,
 } from '../types/studio'
+import { BriefEditorModal } from './BriefEditorModal'
 import { KeyframeWorkbenchPanel } from './KeyframeWorkbenchPanel'
+import { SectionEditorModal } from './SectionEditorModal'
+import { ShotAdvancedModal } from './ShotAdvancedModal'
+import { StageGateBanner } from './StageGateBanner'
+import { StageLockFooter } from './StageLockFooter'
+import { ValidationIssuesModal } from './ValidationIssuesModal'
+import { ExportWorkbenchPanel } from './ExportWorkbenchPanel'
 import { VideoWorkbenchPanel } from './VideoWorkbenchPanel'
 import {
   CAMERA_MOVE_LABELS,
   SHOT_SIZE_LABELS,
   TRANSITION_LABELS,
-  VIDEO_MODE_META,
   formatSectionLabel,
   formatVideoStrategyBadge,
-  formatVideoStrategyTooltip,
 } from '../utils/labels'
 
 interface InspectorPanelProps {
@@ -59,6 +65,7 @@ interface InspectorPanelProps {
   music: MusicStructure | null
   sectionHistory: SectionHistory | null
   storyboard: StoryboardDocument | null
+  stageLocks?: StageLocks
   shots: ResolvedShot[]
   selectedShot: ResolvedShot | null
   validation: ValidationReport | null
@@ -80,6 +87,7 @@ interface InspectorPanelProps {
   } | null
   onDismissRefineInfo: () => void
   onGenerateStoryboard: () => Promise<void>
+  onOpenStoryboardRegen: () => void
   onSaveShots: (shots: Shot[], saveAsNew?: boolean) => Promise<void>
   onApproveStoryboard: (approved: boolean, advanceToStep3?: boolean) => Promise<void>
   keyframeRecommendInfo: {
@@ -114,6 +122,13 @@ interface InspectorPanelProps {
     candidate: RefCandidateItem,
     label?: string,
   ) => Promise<void>
+  onSelectGalleryReference: (
+    shotId: string,
+    kfId: string,
+    galleryPath: string,
+    label?: string,
+  ) => Promise<void>
+  onOpenRefLibrary: () => void
   onUpdateKeyframeReference: (
     shotId: string,
     kfId: string,
@@ -162,6 +177,9 @@ interface InspectorPanelProps {
   ) => Promise<void>
   onDeleteShotVideo: (shotId: string) => Promise<void>
   onOpenVideoPromptCoCreate: (shotId: string) => void
+  onToggleStageLock: (step: 1 | 2 | 3 | 4, locked: boolean) => Promise<void>
+  onConfirmAllKeyframes: () => Promise<void>
+  onOpenAutopilot: () => void
 }
 
 function defaultVideoSpec() {
@@ -190,70 +208,31 @@ function stripResolvedFields(s: ResolvedShot): Shot {
     media_level: _ml,
     preview_ref_url: _ref,
     preview_keyframe_urls: _kfs,
+    history_keyframe_images: _hist,
     preview_video_url: _vid,
     ...clean
   } = s
   return clean
 }
 
-const SECTION_BASE_OPTIONS: { value: string; label: string }[] = [
-  { value: 'intro', label: '前奏' },
-  { value: 'verse', label: '主歌' },
-  { value: 'pre_chorus', label: '预副歌' },
-  { value: 'chorus', label: '副歌' },
-  { value: 'interlude', label: '间奏' },
-  { value: 'bridge', label: '桥段' },
-  { value: 'outro', label: '尾奏' },
-]
-
-function extractBaseRole(label: string): string {
-  for (const opt of SECTION_BASE_OPTIONS) {
-    if (label === opt.value || label.startsWith(`${opt.value}_`)) return opt.value
+function nextUniqueShotId(shots: Shot[]): string {
+  const used = new Set(shots.map((s) => s.id))
+  let maxNum = shots.length
+  for (const s of shots) {
+    const m = /^shot_(\d+)$/.exec(s.id)
+    if (m) maxNum = Math.max(maxNum, Number(m[1]))
   }
-  return 'verse'
+  let candidate = maxNum + 1
+  while (used.has(`shot_${String(candidate).padStart(3, '0')}`)) {
+    candidate += 1
+  }
+  return `shot_${String(candidate).padStart(3, '0')}`
 }
 
-function renumberSections(list: MusicSection[]): MusicSection[] {
-  const counts: Record<string, number> = {}
-  return list.map((sec, idx) => {
-    const role = extractBaseRole(sec.label)
-    let finalLabel = role
-    if (role !== 'intro' && role !== 'outro' && role !== 'bridge') {
-      counts[role] = (counts[role] || 0) + 1
-      finalLabel = `${role}_${counts[role]}`
-    }
-    return {
-      ...sec,
-      id: `sec_${idx + 1}`,
-      label: finalLabel,
-      mood: '',
-    }
-  })
-}
-
-const SECTION_SOURCE_META: Record<
-  'auto_analyze' | 'llm_refine' | 'manual_edit',
-  { label: string; className: string }
-> = {
-  auto_analyze: {
-    label: '自动识别',
-    className: 'border-slate-500/30 bg-slate-500/10 text-muted',
-  },
-  llm_refine: {
-    label: '千问校正',
-    className: 'border-amber-cinema/40 bg-amber-cinema/15 text-amber-cinema',
-  },
-  manual_edit: {
-    label: '手动编辑',
-    className: 'border-sky-400/40 bg-sky-400/15 text-sky-300',
-  },
-}
-
-function formatShortTime(iso: string): string {
-  const dt = new Date(iso)
-  if (Number.isNaN(dt.getTime())) return ''
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`
+const PACING_LABELS: Record<BriefConfig['pacing_preference'], string> = {
+  narrative: '舒展叙事',
+  balanced: '均衡节奏',
+  beat_driven: '踩点快剪',
 }
 
 export function InspectorPanel({
@@ -264,6 +243,7 @@ export function InspectorPanel({
   music,
   sectionHistory,
   storyboard,
+  stageLocks,
   shots,
   selectedShot,
   validation,
@@ -281,8 +261,9 @@ export function InspectorPanel({
   sectionRefineInfo,
   onDismissRefineInfo,
   onGenerateStoryboard,
+  onOpenStoryboardRegen,
   onSaveShots,
-  onApproveStoryboard,
+  onApproveStoryboard: _onApproveStoryboard,
   keyframeRecommendInfo,
   onDismissKeyframeRecommendInfo,
   onRecommendShotKeyframes,
@@ -294,6 +275,8 @@ export function InspectorPanel({
   onUploadKeyframeReference,
   onSearchKeyframeReferences,
   onSelectWebReference,
+  onSelectGalleryReference,
+  onOpenRefLibrary,
   onUpdateKeyframeReference,
   onUpscaleKeyframeReference,
   onClearKeyframeReference,
@@ -310,40 +293,37 @@ export function InspectorPanel({
   onUpdateShotVideo,
   onDeleteShotVideo,
   onOpenVideoPromptCoCreate,
+  onToggleStageLock,
+  onConfirmAllKeyframes,
+  onOpenAutopilot,
 }: InspectorPanelProps) {
-  const [draftBrief, setDraftBrief] = useState<BriefConfig>(brief)
+  const effectiveLocks: StageLocks = stageLocks ?? project.stage_locks ?? {
+    step1: { locked: false, locked_at: null, locked_by: null },
+    step2: { locked: Boolean(storyboard?.approved), locked_at: storyboard?.approved_at ?? null, locked_by: 'director' },
+    step3: { locked: false, locked_at: null, locked_by: null },
+    step4: { locked: false, locked_at: null, locked_by: null },
+  }
+
+  const [sectionModalOpen, setSectionModalOpen] = useState(false)
+  const [sectionModalTab, setSectionModalTab] = useState<'edit' | 'history'>('edit')
+  const [briefModalOpen, setBriefModalOpen] = useState(false)
+  const [shotAdvancedOpen, setShotAdvancedOpen] = useState(false)
+  const [validationModalOpen, setValidationModalOpen] = useState(false)
+
   const [draftShot, setDraftShot] = useState<Shot | null>(
     selectedShot ? stripResolvedFields(selectedShot) : null,
   )
-  const [editingSections, setEditingSections] = useState(false)
-  const [draftSections, setDraftSections] = useState<MusicSection[]>(music?.sections ?? [])
-  const [historyOpen, setHistoryOpen] = useState(false)
-  const [confirmClearAll, setConfirmClearAll] = useState(false)
-
-  useEffect(() => {
-    setDraftBrief(brief)
-  }, [brief])
-
-  useEffect(() => {
-    setDraftSections(music?.sections ?? [])
-    setEditingSections(false)
-  }, [music])
-
-  useEffect(() => {
-    setHistoryOpen(false)
-    setConfirmClearAll(false)
-  }, [project.slug])
-
-  useEffect(() => {
-    if (editingSections || !sectionHistory?.snapshots.length) {
-      setHistoryOpen(false)
-      setConfirmClearAll(false)
-    }
-  }, [editingSections, sectionHistory?.snapshots.length])
 
   useEffect(() => {
     setDraftShot(selectedShot ? stripResolvedFields(selectedShot) : null)
   }, [selectedShot])
+
+  useEffect(() => {
+    setSectionModalOpen(false)
+    setBriefModalOpen(false)
+    setShotAdvancedOpen(false)
+    setValidationModalOpen(false)
+  }, [project.slug])
 
   function snapNearestBeat(t: number): number {
     if (!music?.beats?.length) return Number(t.toFixed(2))
@@ -359,46 +339,41 @@ export function InspectorPanel({
     return Number(best.toFixed(3))
   }
 
-  async function handleSaveSingleShot() {
-    if (!draftShot) return
+  async function saveUpdatedShot(updatedShot: Shot) {
     const updated = shots
-      .map((s) => (s.id === draftShot.id ? draftShot : stripResolvedFields(s)))
+      .map((s) => (s.id === updatedShot.id ? updatedShot : stripResolvedFields(s)))
       .sort((a, b) => a.start_s - b.start_s)
       .map((s, idx) => ({ ...s, index: idx + 1 }))
     await onSaveShots(updated, false)
   }
 
-  async function handleConfirmStoryboard() {
-    if (
-      draftShot &&
-      selectedShot &&
-      JSON.stringify(draftShot) !== JSON.stringify(stripResolvedFields(selectedShot))
-    ) {
-      await handleSaveSingleShot()
-    }
-    await onApproveStoryboard(true, true)
+  async function handleSaveSingleShot() {
+    if (!draftShot) return
+    await saveUpdatedShot(draftShot)
   }
 
-  async function handleSplitShot() {
-    if (!draftShot) return
-    const dur = draftShot.end_s - draftShot.start_s
+  async function handleSplitShot(target?: Shot | null) {
+    const srcShot = target ?? draftShot
+    if (!srcShot) return
+    const dur = srcShot.end_s - srcShot.start_s
     if (dur < 1.0) return
-    const playheadInside = currentTime > draftShot.start_s + 0.4 && currentTime < draftShot.end_s - 0.4
-    const splitRaw = playheadInside ? currentTime : (draftShot.start_s + draftShot.end_s) / 2
+    const playheadInside = currentTime > srcShot.start_s + 0.4 && currentTime < srcShot.end_s - 0.4
+    const splitRaw = playheadInside ? currentTime : (srcShot.start_s + srcShot.end_s) / 2
     const splitT = snapNearestBeat(splitRaw)
-    if (splitT <= draftShot.start_s + 0.35 || splitT >= draftShot.end_s - 0.35) return
+    if (splitT <= srcShot.start_s + 0.35 || splitT >= srcShot.end_s - 0.35) return
 
-    const secondId = `${draftShot.id}_b`
-    const first: Shot = { ...draftShot, end_s: splitT }
+    const secondId = nextUniqueShotId(shots)
+    const first: Shot = { ...srcShot, end_s: Number(splitT.toFixed(3)) }
     const second: Shot = {
-      ...draftShot,
+      ...srcShot,
       id: secondId,
-      start_s: splitT,
-      visual_desc: `${draftShot.visual_desc}（接续镜头）`,
+      start_s: Number(splitT.toFixed(3)),
+      visual_desc: `${srcShot.visual_desc}（接续镜头）`,
       keyframes: [],
       video: defaultVideoSpec(),
     }
-    const idx = shots.findIndex((s) => s.id === draftShot.id)
+    const idx = shots.findIndex((s) => s.id === srcShot.id)
+    if (idx < 0) return
     const list = shots.map(stripResolvedFields)
     list.splice(idx, 1, first, second)
     const normalized = list.map((s, i) => ({ ...s, index: i + 1 }))
@@ -423,26 +398,48 @@ export function InspectorPanel({
     await onSaveShots(normalized, false)
   }
 
-  async function handleDeleteShot() {
-    if (!draftShot || shots.length <= 1) return
+  async function handleDeleteShot(targetShotId?: string) {
+    const idToDelete = targetShotId ?? draftShot?.id
+    if (!idToDelete || shots.length <= 1) return
+    const idx = shots.findIndex((s) => s.id === idToDelete)
     const remaining = shots
-      .filter((s) => s.id !== draftShot.id)
+      .filter((s) => s.id !== idToDelete)
       .map(stripResolvedFields)
       .map((s, i) => ({ ...s, index: i + 1 }))
     await onSaveShots(remaining, false)
-    onSelectShotId(remaining[0].id)
+    const fallbackShot = remaining[Math.min(Math.max(0, idx), remaining.length - 1)]
+    if (fallbackShot) {
+      onSelectShotId(fallbackShot.id)
+      onSeek(fallbackShot.start_s)
+    }
   }
 
   async function handleAddDefaultShot() {
-    const start = shots.length ? shots[shots.length - 1].end_s : 0
-    const end = Math.min(music?.duration_s || start + 4, start + 4)
-    const newId = `shot_${String(shots.length + 1).padStart(3, '0')}`
+    const lastShot = shots.length ? shots[shots.length - 1] : null
+    const maxDur = music?.duration_s ?? (lastShot ? lastShot.end_s + 4 : 4)
+    const remainingTail = lastShot ? maxDur - lastShot.end_s : maxDur
+
+    if (lastShot && remainingTail < 0.6) {
+      const splitCandidate =
+        (draftShot && draftShot.end_s - draftShot.start_s >= 1.0 ? draftShot : null) ||
+        ([...shots].reverse().find((s) => s.end_s - s.start_s >= 1.0) ?? null)
+      if (splitCandidate) {
+        await handleSplitShot(splitCandidate)
+        return
+      }
+    }
+
+    const start = lastShot ? lastShot.end_s : 0
+    const end = lastShot
+      ? Math.min(maxDur, start + Math.min(4, Math.max(1.2, remainingTail)))
+      : Math.min(maxDur, 4)
+    const newId = nextUniqueShotId(shots)
     const added: Shot = {
       id: newId,
       index: shots.length + 1,
-      section_id: music?.sections[0]?.id || 'sec_1',
+      section_id: lastShot?.section_id || music?.sections[0]?.id || 'sec_1',
       start_s: Number(start.toFixed(3)),
-      end_s: Number((end > start ? end : start + 3).toFixed(3)),
+      end_s: Number((end > start + 0.2 ? end : start + 2.5).toFixed(3)),
       lyric: '',
       visual_desc: '中景，补充具体画面构图与光影动作描述',
       shot_size: 'medium',
@@ -456,1062 +453,658 @@ export function InspectorPanel({
     }
     await onSaveShots([...shots.map(stripResolvedFields), added], false)
     onSelectShotId(newId)
+    onSeek(added.start_s)
   }
 
-  // Step 1: Music Analysis + Creative Brief
+  // =====================================================================
+  // STEP 1: Music Analysis + Brief (Simplified Summary Cards + Modals)
+  // =====================================================================
   if (step === 1) {
+    const step1Locked = effectiveLocks.step1.locked
+    const musicReady = Boolean(music && music.sections.length > 0)
+
     return (
-      <div className="flex h-full flex-col overflow-y-auto border-l border-hairline bg-console p-4 text-xs">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-semibold text-ink">1. 乐理解析与导演简报</h2>
-            <p className="text-muted">模式：{mode?.name || project.mode}</p>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={onAnalyzeAudio}
-              title="仅用声学算法 + 歌词规则快速重算乐段"
-              className="flex items-center gap-1 rounded border border-hairline bg-elevated px-2 py-1.5 font-medium text-ink hover:border-amber-cinema/60 disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${busyAction === 'analyze' ? 'animate-spin' : ''}`} />
-              {busyAction === 'analyze' ? '识别中...' : '重新识别'}
-            </button>
-            <button
-              type="button"
-              disabled={busyAction !== null || !music}
-              onClick={onRefineSections}
-              title="结合本机千问 4 语义分析歌词与能量曲线，智能校正乐段类型与切分点"
-              className="flex items-center gap-1 rounded border border-amber-cinema/50 bg-amber-cinema/15 px-2.5 py-1.5 font-medium text-amber-cinema hover:bg-amber-cinema/25 disabled:opacity-45"
-            >
-              <Sparkles className={`h-3.5 w-3.5 ${busyAction === 'refine_sections' ? 'animate-pulse' : ''}`} />
-              {busyAction === 'refine_sections' ? '千问校正中...' : '千问校正'}
-            </button>
+      <div className="flex h-full min-h-0 flex-col border-l border-hairline bg-console text-xs">
+        <div className="shrink-0 border-b border-hairline px-4 py-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-ink">1. 导歌解析与导演简报</h2>
+              <p className="text-[11px] text-muted">模式：{mode?.name || project.mode}</p>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={step1Locked || busyAction !== null}
+                onClick={onAnalyzeAudio}
+                title="重跑音频特征与节拍识别"
+                className="flex items-center gap-1 rounded border border-hairline bg-canvas px-2 py-1.5 text-[11px] text-ink hover:border-amber-cinema/60 disabled:opacity-45"
+              >
+                <RefreshCw className={`h-3 w-3 ${busyAction === 'analyze' ? 'animate-spin' : ''}`} />
+                {busyAction === 'analyze' ? '识别中' : '重识别'}
+              </button>
+              <button
+                type="button"
+                disabled={step1Locked || busyAction !== null || !music}
+                onClick={onRefineSections}
+                title="千问 4 语义校正乐段边界"
+                className="flex items-center gap-1 rounded border border-amber-cinema/45 bg-amber-cinema/15 px-2.5 py-1.5 text-[11px] font-medium text-amber-cinema hover:bg-amber-cinema/25 disabled:opacity-45"
+              >
+                <Sparkles className={`h-3 w-3 ${busyAction === 'refine_sections' ? 'animate-pulse' : ''}`} />
+                {busyAction === 'refine_sections' ? '校正中...' : '千问校正'}
+              </button>
+            </div>
           </div>
         </div>
 
-        {/* Music Skeleton Summary */}
-        {music ? (
-          <div className="mb-4 space-y-2 rounded border border-hairline bg-canvas p-3">
-            <div className="grid grid-cols-3 gap-2 text-center">
-              <div className="rounded bg-console p-2">
-                <div className="text-[11px] text-muted">BPM 节奏</div>
-                <div className="mono-num mt-0.5 text-sm font-semibold text-amber-cinema">
-                  {music.bpm.toFixed(1)}
-                </div>
-              </div>
-              <div className="rounded bg-console p-2">
-                <div className="text-[11px] text-muted">总时长</div>
-                <div className="mono-num mt-0.5 text-sm font-semibold text-ink">
-                  {music.duration_s.toFixed(1)}s
-                </div>
-              </div>
-              <div className="rounded bg-console p-2">
-                <div className="text-[11px] text-muted">歌词对齐</div>
-                <div className="mt-0.5 text-sm font-semibold text-ink">
-                  {music.lyrics.length} 行
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1">
-              <span className="text-[11px] font-medium text-muted">
-                {editingSections ? '调整乐段类型与切分秒数' : '乐段结构（点击可试听）'}
-              </span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {sectionHistory && sectionHistory.snapshots.length >= 2 && !editingSections && (
-                  <>
-                    <select
-                      aria-label="切换历史乐段版本"
-                      value={sectionHistory.active_version_id ?? ''}
-                      disabled={busyAction !== null}
-                      onChange={(e) => {
-                        if (e.target.value) onRollbackSections(e.target.value)
-                      }}
-                      className="rounded border border-hairline bg-console px-1.5 py-0.5 text-[11px] text-ink"
-                    >
-                      {sectionHistory.snapshots.map((snap) => (
-                        <option key={snap.version_id} value={snap.version_id}>
-                          {snap.version_id} · {snap.note}
-                        </option>
-                      ))}
-                    </select>
+        <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-4">
+          {/* Music Card */}
+          <section className="space-y-3 rounded-lg border border-hairline bg-canvas p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-semibold text-ink">音乐结构与节拍骨架</h3>
+              {music && (
+                <div className="flex items-center gap-1.5">
+                  {sectionHistory && sectionHistory.snapshots.length > 0 && (
                     <button
                       type="button"
-                      disabled={
-                        busyAction !== null ||
-                        sectionHistory.active_version_id === sectionHistory.snapshots[0]?.version_id
-                      }
-                      onClick={() => onRollbackSections()}
-                      title="回退到上一个乐段版本"
-                      className="flex items-center gap-1 rounded border border-hairline bg-console px-2 py-0.5 text-[11px] text-amber-cinema hover:border-amber-cinema/60 disabled:opacity-40"
+                      onClick={() => {
+                        setSectionModalTab('history')
+                        setSectionModalOpen(true)
+                      }}
+                      className="flex items-center gap-1 rounded border border-hairline bg-console px-2 py-1 text-[11px] text-muted hover:text-ink"
                     >
-                      <Undo2 className="h-3 w-3" />
-                      回退上一版
+                      <History className="h-3 w-3" />
+                      历史 ({sectionHistory.snapshots.length})
                     </button>
-                  </>
-                )}
-                {sectionHistory && sectionHistory.snapshots.length >= 1 && !editingSections && (
-                  <button
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={() => {
-                      setHistoryOpen((prev) => !prev)
-                      setConfirmClearAll(false)
-                    }}
-                    title="查看并删除自动或手工生成的乐段历史版本"
-                    className={`flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] disabled:opacity-40 ${
-                      historyOpen
-                        ? 'border-amber-cinema/60 bg-amber-cinema/10 text-amber-cinema'
-                        : 'border-hairline bg-console text-muted hover:border-amber-cinema/60 hover:text-ink'
-                    }`}
-                  >
-                    <History className="h-3 w-3" />
-                    管理历史 ({sectionHistory.snapshots.length})
-                  </button>
-                )}
-                {!editingSections ? (
+                  )}
                   <button
                     type="button"
                     onClick={() => {
-                      setDraftSections(music.sections)
-                      setEditingSections(true)
+                      setSectionModalTab('edit')
+                      setSectionModalOpen(true)
                     }}
-                    className="flex items-center gap-1 rounded border border-hairline bg-console px-2 py-0.5 text-[11px] text-ink hover:border-amber-cinema/60"
+                    className="flex items-center gap-1 rounded border border-hairline bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink hover:border-amber-cinema/60"
                   >
                     <Edit3 className="h-3 w-3" />
                     编辑乐段
                   </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDraftSections(music.sections)
-                        setEditingSections(false)
-                      }}
-                      className="rounded border border-hairline px-2 py-0.5 text-[11px] text-muted hover:text-ink"
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busyAction !== null}
-                      onClick={async () => {
-                        await onSaveSections(renumberSections(draftSections))
-                        setEditingSections(false)
-                      }}
-                      className="flex items-center gap-1 rounded bg-amber-cinema px-2 py-0.5 text-[11px] font-semibold text-canvas hover:brightness-110 disabled:opacity-45"
-                    >
-                      <Save className="h-3 w-3" />
-                      {busyAction === 'sections' ? '保存中...' : '保存乐段'}
-                    </button>
-                  </>
-                )}
-              </div>
+                </div>
+              )}
             </div>
 
-            {historyOpen && !editingSections && sectionHistory && sectionHistory.snapshots.length > 0 && (
-              <div className="space-y-2 rounded border border-hairline bg-console/80 p-2">
-                <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <span className="text-[11px] font-medium text-ink">
-                    乐段历史（共 {sectionHistory.snapshots.length} 版）
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1">
-                    {sectionHistory.snapshots.length >= 2 && (
-                      <button
-                        type="button"
-                        disabled={busyAction !== null}
-                        onClick={async () => {
-                          setConfirmClearAll(false)
-                          await onClearSectionHistory(true)
-                        }}
-                        className="rounded border border-hairline bg-canvas px-1.5 py-0.5 text-[11px] text-muted hover:border-amber-cinema/60 hover:text-ink disabled:opacity-40"
-                      >
-                        仅留当前
-                      </button>
-                    )}
-                    {confirmClearAll ? (
-                      <>
-                        <button
-                          type="button"
-                          disabled={busyAction !== null}
-                          onClick={async () => {
-                            await onClearSectionHistory(false)
-                            setConfirmClearAll(false)
-                            setHistoryOpen(false)
-                          }}
-                          className="rounded border border-red-400/50 bg-red-500/20 px-1.5 py-0.5 text-[11px] font-medium text-red-200 hover:bg-red-500/30 disabled:opacity-40"
-                        >
-                          确认清空
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyAction !== null}
-                          onClick={() => setConfirmClearAll(false)}
-                          className="rounded border border-hairline px-1.5 py-0.5 text-[11px] text-muted hover:text-ink"
-                        >
-                          取消
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={busyAction !== null}
-                        onClick={() => setConfirmClearAll(true)}
-                        className="rounded border border-hairline bg-canvas px-1.5 py-0.5 text-[11px] text-red-300/85 hover:border-red-400/50 hover:text-red-200 disabled:opacity-40"
-                      >
-                        清空全部
-                      </button>
-                    )}
+            {music ? (
+              <>
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="rounded bg-console p-2">
+                    <div className="text-[10px] text-muted">BPM</div>
+                    <div className="mono-num font-semibold text-amber-cinema">{music.bpm.toFixed(1)}</div>
+                  </div>
+                  <div className="rounded bg-console p-2">
+                    <div className="text-[10px] text-muted">总时长</div>
+                    <div className="mono-num font-semibold text-ink">{music.duration_s.toFixed(1)}s</div>
+                  </div>
+                  <div className="rounded bg-console p-2">
+                    <div className="text-[10px] text-muted">乐段 / 歌词</div>
+                    <div className="mono-num font-semibold text-ink">
+                      {music.sections.length} 段 · {music.lyrics.length} 句
+                    </div>
                   </div>
                 </div>
 
-                <div className="max-h-48 space-y-1 overflow-y-auto pr-0.5">
-                  {[...sectionHistory.snapshots].reverse().map((snap) => {
-                    const isActive = snap.version_id === sectionHistory.active_version_id
-                    const sourceMeta = SECTION_SOURCE_META[snap.source] ?? SECTION_SOURCE_META.auto_analyze
-                    const shortTime = formatShortTime(snap.created_at)
-                    const deleteTitle = isActive
-                      ? sectionHistory.snapshots.length > 1
-                        ? '删除当前版本并自动切换至相邻版本'
-                        : '删除该历史记录（保留当前乐段）'
-                      : '删除该历史版本'
-                    return (
-                      <div
-                        key={snap.version_id}
-                        className={`flex items-center justify-between gap-2 rounded border px-2 py-1.5 text-[11px] ${
-                          isActive
-                            ? 'border-amber-cinema/45 bg-amber-cinema/10'
-                            : 'border-hairline bg-canvas'
-                        }`}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="mono-num font-semibold text-ink">{snap.version_id}</span>
-                            <span className={`rounded border px-1 py-0 text-[10px] ${sourceMeta.className}`}>
-                              {sourceMeta.label}
-                            </span>
-                            {isActive && (
-                              <span className="rounded border border-emerald-400/40 bg-emerald-400/15 px-1 py-0 text-[10px] text-emerald-300">
-                                当前生效
-                              </span>
-                            )}
-                            {shortTime && <span className="mono-num text-[10px] text-muted">{shortTime}</span>}
-                          </div>
-                          {snap.note && (
-                            <div className="mt-0.5 truncate text-[11px] text-muted" title={snap.note}>
-                              {snap.note}
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-1">
-                          {!isActive && (
-                            <button
-                              type="button"
-                              disabled={busyAction !== null}
-                              onClick={() => onRollbackSections(snap.version_id)}
-                              className="rounded border border-hairline bg-console px-1.5 py-0.5 text-[11px] text-ink hover:border-amber-cinema/60 hover:text-amber-cinema disabled:opacity-40"
-                            >
-                              切换
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            disabled={busyAction !== null}
-                            onClick={() => onDeleteSectionSnapshot(snap.version_id)}
-                            title={deleteTitle}
-                            aria-label={`删除 ${snap.version_id}`}
-                            className="rounded border border-hairline bg-console p-1 text-muted hover:border-red-400/50 hover:text-red-300 disabled:opacity-40"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-            )}
-
-            {editingSections ? (
-              <div className="max-h-56 space-y-1.5 overflow-y-auto pt-1">
-                {draftSections.map((sec, idx) => {
-                  const baseRole = extractBaseRole(sec.label)
-                  const isLast = idx === draftSections.length - 1
-                  return (
-                    <div
-                      key={`${sec.id}-${idx}`}
-                      className="flex flex-wrap items-center gap-1.5 rounded border border-hairline bg-console p-1.5 text-[11px]"
-                    >
-                      <select
-                        value={baseRole}
-                        onChange={(e) => {
-                          const next = [...draftSections]
-                          next[idx] = { ...sec, label: e.target.value }
-                          setDraftSections(next)
-                        }}
-                        className="rounded border border-hairline bg-canvas px-1.5 py-1 text-ink"
-                      >
-                        {SECTION_BASE_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-
-                      <input
-                        type="number"
-                        step="0.1"
-                        value={Number(sec.start_s.toFixed(2))}
-                        onChange={(e) => {
-                          const v = Math.max(0, Number(e.target.value))
-                          const next = [...draftSections]
-                          next[idx] = { ...sec, start_s: v }
-                          if (idx > 0 && v > next[idx - 1].start_s + 0.3) {
-                            next[idx - 1] = { ...next[idx - 1], end_s: v }
-                          }
-                          setDraftSections(next)
-                        }}
-                        className="mono-num w-16 rounded border border-hairline bg-canvas px-1.5 py-1 text-ink"
-                      />
-                      <span className="text-muted">-</span>
-                      <input
-                        type="number"
-                        step="0.1"
-                        value={Number(sec.end_s.toFixed(2))}
-                        onChange={(e) => {
-                          const v = Math.min(music.duration_s, Number(e.target.value))
-                          const next = [...draftSections]
-                          next[idx] = { ...sec, end_s: v }
-                          if (idx + 1 < next.length && v < next[idx + 1].end_s - 0.3) {
-                            next[idx + 1] = { ...next[idx + 1], start_s: v }
-                          }
-                          setDraftSections(next)
-                        }}
-                        className="mono-num w-16 rounded border border-hairline bg-canvas px-1.5 py-1 text-ink"
-                      />
-
-                      {!isLast && (
-                        <button
-                          type="button"
-                          title="将结束点设为当前播放头位置"
-                          onClick={() => {
-                            const t = Number(currentTime.toFixed(2))
-                            const next = [...draftSections]
-                            if (t > sec.start_s + 0.5 && t < next[idx + 1].end_s - 0.5) {
-                              next[idx] = { ...sec, end_s: t }
-                              next[idx + 1] = { ...next[idx + 1], start_s: t }
-                              setDraftSections(next)
-                            }
-                          }}
-                          className="rounded border border-hairline bg-canvas p-1 text-muted hover:text-amber-cinema"
-                        >
-                          <Crosshair className="h-3 w-3" />
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        title="在播放头或中点拆分为两段"
-                        onClick={() => {
-                          const mid = (sec.start_s + sec.end_s) / 2
-                          const splitT = Number(
-                            (currentTime > sec.start_s + 1 && currentTime < sec.end_s - 1 ? currentTime : mid).toFixed(2),
-                          )
-                          if (splitT <= sec.start_s + 0.5 || splitT >= sec.end_s - 0.5) return
-                          const next = [...draftSections]
-                          next.splice(
-                            idx,
-                            1,
-                            { ...sec, end_s: splitT },
-                            { ...sec, id: `${sec.id}_b`, start_s: splitT },
-                          )
-                          setDraftSections(next)
-                        }}
-                        className="rounded border border-hairline bg-canvas p-1 text-muted hover:text-ink"
-                      >
-                        <Scissors className="h-3 w-3" />
-                      </button>
-
-                      {draftSections.length > 1 && idx > 0 && (
-                        <button
-                          type="button"
-                          title="并入上一段"
-                          onClick={() => {
-                            const next = [...draftSections]
-                            next[idx - 1] = { ...next[idx - 1], end_s: sec.end_s }
-                            next.splice(idx, 1)
-                            setDraftSections(next)
-                          }}
-                          className="rounded border border-hairline bg-canvas p-1 text-muted hover:text-rose-300"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            ) : (
-              <div className="space-y-1.5 pt-1">
                 {sectionRefineInfo && (
-                  <div className="rounded border border-amber-cinema/40 bg-amber-cinema/10 p-2 text-[11px]">
-                    <div className="flex items-center justify-between gap-2 font-medium text-amber-cinema">
-                      <span className="flex items-center gap-1">
-                        <Sparkles className="h-3 w-3" />
-                        千问 4 语义校验完成
-                      </span>
-                      <button
-                        type="button"
-                        onClick={onDismissRefineInfo}
-                        aria-label="关闭校验说明"
-                        className="rounded p-0.5 text-amber-cinema/80 hover:bg-amber-cinema/20 hover:text-amber-cinema"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
+                  <div className="flex items-start justify-between gap-2 rounded border border-amber-cinema/40 bg-amber-cinema/10 px-2.5 py-2 text-[11px] text-amber-100">
+                    <div className="leading-relaxed">
+                      <span className="font-medium text-amber-cinema">千问乐段校正：</span>
+                      {sectionRefineInfo.summary}
                     </div>
-                    {sectionRefineInfo.summary && (
-                      <p className="mt-1 leading-relaxed text-ink/90">{sectionRefineInfo.summary}</p>
-                    )}
+                    <button
+                      type="button"
+                      onClick={onDismissRefineInfo}
+                      className="shrink-0 rounded p-0.5 text-amber-cinema/80 hover:text-amber-cinema"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
                   </div>
                 )}
-                <div className="max-h-48 overflow-y-auto">
-                  <table className="w-full text-left text-[11px]">
-                    <thead className="text-muted">
-                      <tr>
-                        <th className="py-1">乐段</th>
-                        <th className="py-1">区间</th>
-                        <th className="py-1 text-right">均能量</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-hairline">
-                      {music.sections.map((sec) => {
-                        const reason = sectionRefineInfo?.reasons[sec.id]
-                        return (
-                          <tr
-                            key={sec.id}
-                            onClick={() => onSeek(sec.start_s)}
-                            title={reason || undefined}
-                            className="cursor-pointer transition hover:bg-elevated/60"
-                          >
-                            <td className="py-1 pr-2">
-                              <div className="font-medium text-ink">{formatSectionLabel(sec.label)}</div>
-                              {reason && (
-                                <div className="mt-0.5 text-[10px] leading-snug text-muted">{reason}</div>
-                              )}
-                            </td>
-                            <td className="mono-num whitespace-nowrap py-1 align-top text-muted">
-                              {sec.start_s.toFixed(2)}s – {sec.end_s.toFixed(2)}s
-                            </td>
-                            <td className="mono-num whitespace-nowrap py-1 text-right align-top text-amber-cinema">
-                              {(sec.avg_energy * 100).toFixed(0)}%
-                            </td>
-                          </tr>
-                        )
-                      })}
-                    </tbody>
-                  </table>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {music.sections.map((sec) => (
+                    <button
+                      key={sec.id}
+                      type="button"
+                      onClick={() => onSeek(sec.start_s)}
+                      title={`${sec.start_s.toFixed(1)}s - ${sec.end_s.toFixed(1)}s`}
+                      className="rounded border border-hairline bg-console px-2 py-1 text-[11px] text-ink transition hover:border-amber-cinema/60 hover:text-amber-cinema"
+                    >
+                      <span className="font-medium">{formatSectionLabel(sec.label)}</span>
+                      <span className="mono-num ml-1 text-[10px] text-muted">
+                        {sec.start_s.toFixed(0)}–{sec.end_s.toFixed(0)}s
+                      </span>
+                    </button>
+                  ))}
                 </div>
+              </>
+            ) : (
+              <div className="rounded border border-dashed border-hairline bg-console p-5 text-center text-muted">
+                尚未解析音频结构，点击右上角「重识别」开始提取节拍与乐段。
               </div>
             )}
-          </div>
-        ) : (
-          <div className="mb-4 rounded border border-dashed border-hairline bg-canvas p-4 text-center text-muted">
-            尚未生成乐理结构，点击上方「重新解析音频」提取节拍与乐段。
-          </div>
-        )}
+          </section>
 
-        {/* Brief Form */}
-        <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="font-medium text-ink">导演简报 (brief.yaml)</h3>
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={() => onOpenBriefCoCreate(draftBrief)}
-              title="打开多轮对话工作台，与千问 4 一起构思简报"
-              className="flex items-center gap-1 rounded border border-amber-cinema/50 bg-amber-cinema/15 px-2.5 py-1 text-[11px] font-medium text-amber-cinema transition hover:bg-amber-cinema/25 disabled:opacity-45"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              与千问共创
-            </button>
-          </div>
-
-          {/* Character Mode Segmented Toggle */}
-          <div className="flex items-center justify-between gap-2 rounded border border-hairline bg-canvas px-2.5 py-1.5">
-            <span className="text-muted">角色模式</span>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setDraftBrief({ ...draftBrief, no_protagonist: true })}
-                className={`rounded px-2 py-0.5 text-[11px] transition ${
-                  draftBrief.no_protagonist
-                    ? 'bg-amber-cinema font-semibold text-canvas'
-                    : 'text-muted hover:bg-elevated hover:text-ink'
-                }`}
-              >
-                无主角模式
-              </button>
-              <button
-                type="button"
-                onClick={() => setDraftBrief({ ...draftBrief, no_protagonist: false })}
-                className={`rounded px-2 py-0.5 text-[11px] transition ${
-                  !draftBrief.no_protagonist
-                    ? 'bg-amber-cinema font-semibold text-canvas'
-                    : 'text-muted hover:bg-elevated hover:text-ink'
-                }`}
-              >
-                固定主角
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-muted">主题 / 故事核心</label>
-            <textarea
-              rows={3}
-              value={draftBrief.theme}
-              onChange={(e) => setDraftBrief({ ...draftBrief, theme: e.target.value })}
-              className="w-full resize-y rounded border border-hairline bg-canvas px-2.5 py-1.5 leading-relaxed text-ink focus:border-amber-cinema focus:outline-none"
-            />
-          </div>
-
-          <div>
-            <label className="mb-1 block text-muted">视觉风格</label>
-            <textarea
-              rows={3}
-              value={draftBrief.visual_style}
-              onChange={(e) => setDraftBrief({ ...draftBrief, visual_style: e.target.value })}
-              className="w-full resize-y rounded border border-hairline bg-canvas px-2.5 py-1.5 leading-relaxed text-ink focus:border-amber-cinema focus:outline-none"
-            />
-          </div>
-
-          <div>
-            <label className="mb-1 block text-muted">色板基调</label>
-            <textarea
-              rows={2}
-              value={draftBrief.color_palette}
-              onChange={(e) => setDraftBrief({ ...draftBrief, color_palette: e.target.value })}
-              className="w-full resize-y rounded border border-hairline bg-canvas px-2.5 py-1.5 leading-relaxed text-ink focus:border-amber-cinema focus:outline-none"
-            />
-          </div>
-
-          {draftBrief.no_protagonist ? (
-            <div className="rounded border border-dashed border-hairline bg-canvas px-2.5 py-2 text-[11px] leading-relaxed text-muted">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-amber-cinema">
-                  无主角模式 · 已免去主角外观设定
-                </span>
-                {draftBrief.protagonist && (
-                  <button
-                    type="button"
-                    onClick={() => setDraftBrief({ ...draftBrief, protagonist: '' })}
-                    className="text-[10px] underline hover:text-ink"
-                  >
-                    清空旧主角记录
-                  </button>
-                )}
+          {/* Creative Brief Summary Card */}
+          <section className="space-y-3 rounded-lg border border-hairline bg-canvas p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-semibold text-ink">导演创作简报 (brief.yaml)</h3>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={step1Locked || busyAction !== null}
+                  onClick={() => onOpenBriefCoCreate(brief)}
+                  className="flex items-center gap-1 rounded border border-amber-cinema/45 bg-amber-cinema/15 px-2.5 py-1 text-[11px] font-medium text-amber-cinema hover:bg-amber-cinema/25 disabled:opacity-45"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  千问共创
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBriefModalOpen(true)}
+                  className="flex items-center gap-1 rounded border border-hairline bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink hover:border-amber-cinema/60"
+                >
+                  <Edit3 className="h-3 w-3" />
+                  编辑简报
+                </button>
               </div>
-              <p className="mt-0.5">
-                生成分镜与关键帧时自动关闭人物一致性锚定；核心视觉主体或群像调度可写在主题或补充要求中。
-              </p>
             </div>
-          ) : (
-            <div>
-              <label className="mb-1 block text-muted">主角外观设定</label>
-              <textarea
-                rows={3}
-                value={draftBrief.protagonist}
-                onChange={(e) => setDraftBrief({ ...draftBrief, protagonist: e.target.value })}
-                className="w-full resize-y rounded border border-hairline bg-canvas px-2.5 py-1.5 leading-relaxed text-ink focus:border-amber-cinema focus:outline-none"
-              />
-            </div>
-          )}
 
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="mb-1 block text-muted">剪辑节奏偏好</label>
-              <select
-                value={draftBrief.pacing_preference}
-                onChange={(e) =>
-                  setDraftBrief({
-                    ...draftBrief,
-                    pacing_preference: e.target.value as BriefConfig['pacing_preference'],
-                  })
-                }
-                className="w-full rounded border border-hairline bg-canvas px-2.5 py-1.5 text-ink focus:border-amber-cinema focus:outline-none"
+            <div className="flex flex-wrap gap-1.5 text-[11px]">
+              <span className="rounded border border-hairline bg-console px-2 py-0.5 text-ink">
+                {brief.no_protagonist ? '无主角群像' : '固定主角'}
+              </span>
+              <span className="rounded border border-hairline bg-console px-2 py-0.5 text-ink">
+                {brief.aspect_ratio}
+              </span>
+              <span className="rounded border border-hairline bg-console px-2 py-0.5 text-ink">
+                {PACING_LABELS[brief.pacing_preference]}
+              </span>
+            </div>
+
+            <div className="space-y-2 text-[11px]">
+              <div className="rounded bg-console px-2.5 py-2">
+                <span className="text-muted">核心主题：</span>
+                <span className="text-ink/95">{brief.theme?.trim() || '（待补充主题故事）'}</span>
+              </div>
+              <div className="rounded bg-console px-2.5 py-2">
+                <span className="text-muted">视觉风格与材质：</span>
+                <span className="text-ink/95">
+                  {brief.visual_style?.trim() || '（待补充视觉与材质要求）'}
+                </span>
+              </div>
+              <div className="rounded bg-console px-2.5 py-2">
+                <span className="text-muted">色板基调：</span>
+                <span className="text-ink/95">{brief.color_palette?.trim() || '（待补充色彩基调）'}</span>
+              </div>
+            </div>
+
+            {shots.length === 0 && musicReady && !step1Locked && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={onGenerateStoryboard}
+                className="flex w-full items-center justify-center gap-1.5 rounded border border-amber-cinema/50 bg-amber-cinema/15 py-2 text-xs font-semibold text-amber-cinema hover:bg-amber-cinema/25 disabled:opacity-45"
               >
-                <option value="narrative">舒展叙事</option>
-                <option value="balanced">均衡节奏</option>
-                <option value="beat_driven">踩点快剪</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-muted">画面比例</label>
-              <select
-                value={draftBrief.aspect_ratio}
-                onChange={(e) =>
-                  setDraftBrief({
-                    ...draftBrief,
-                    aspect_ratio: e.target.value as '16:9' | '9:16',
-                  })
-                }
-                className="w-full rounded border border-hairline bg-canvas px-2.5 py-1.5 text-ink focus:border-amber-cinema focus:outline-none"
-              >
-                <option value="16:9">16:9 横屏</option>
-                <option value="9:16">9:16 竖屏</option>
-              </select>
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-muted">导演补充要求</label>
-            <textarea
-              rows={3}
-              value={draftBrief.custom_notes}
-              onChange={(e) => setDraftBrief({ ...draftBrief, custom_notes: e.target.value })}
-              className="w-full resize-y rounded border border-hairline bg-canvas px-2.5 py-1.5 leading-relaxed text-ink focus:border-amber-cinema focus:outline-none"
-            />
-          </div>
-
-          <div className="flex items-center gap-2 pt-1">
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={() => onSaveBrief(draftBrief)}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded border border-hairline bg-elevated py-2 font-medium text-ink hover:border-amber-cinema/60"
-            >
-              <Save className="h-3.5 w-3.5" />
-              保存简报
-            </button>
-            <button
-              type="button"
-              disabled={busyAction !== null || !music}
-              onClick={onGenerateStoryboard}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded bg-amber-cinema py-2 font-semibold text-canvas hover:brightness-110 disabled:opacity-45"
-            >
-              <Cpu className="h-3.5 w-3.5" />
-              {busyAction === 'generate' ? '千问生成中...' : '用千问生成分镜'}
-            </button>
-          </div>
+                <Cpu className="h-3.5 w-3.5" />
+                {busyAction === 'generate' ? '千问生成文字分镜中...' : '直接由千问生成文字分镜'}
+              </button>
+            )}
+          </section>
         </div>
+
+        <StageLockFooter
+          step={1}
+          nextStepLabel="第 2 步分镜"
+          lockInfo={effectiveLocks.step1}
+          stageLocks={effectiveLocks}
+          readinessSummary={
+            musicReady ? `已解析 ${music!.sections.length} 乐段 · ${brief.aspect_ratio}` : '待解析音频'
+          }
+          canLock={musicReady}
+          blockReason={!musicReady ? '请先完成音频解析' : null}
+          busyAction={busyAction}
+          onToggleLock={(locked) => onToggleStageLock(1, locked)}
+          onGoToStep={onGoToStep}
+          onOpenAutopilot={onOpenAutopilot}
+        />
+
+        <SectionEditorModal
+          open={sectionModalOpen}
+          initialTab={sectionModalTab}
+          music={music}
+          sectionHistory={sectionHistory}
+          currentTime={currentTime}
+          locked={step1Locked}
+          busyAction={busyAction}
+          onClose={() => setSectionModalOpen(false)}
+          onSeek={onSeek}
+          onSaveSections={onSaveSections}
+          onRefineSections={onRefineSections}
+          onRollbackSections={onRollbackSections}
+          onDeleteSectionSnapshot={onDeleteSectionSnapshot}
+          onClearSectionHistory={onClearSectionHistory}
+        />
+
+        <BriefEditorModal
+          open={briefModalOpen}
+          brief={brief}
+          locked={step1Locked}
+          busyAction={busyAction}
+          onClose={() => setBriefModalOpen(false)}
+          onSaveBrief={onSaveBrief}
+          onOpenCoCreate={onOpenBriefCoCreate}
+        />
       </div>
     )
   }
 
-  // Step 2: Text Storyboard Editor & Validation
+  // =====================================================================
+  // STEP 2: Text Storyboard Refinement (Gate + Streamlined Editor + Modals)
+  // =====================================================================
   if (step === 2) {
+    if (!effectiveLocks.step1.locked) {
+      const musicReady = Boolean(music && music.sections.length > 0)
+      return (
+        <StageGateBanner
+          currentStep={2}
+          requiredStep={1}
+          requiredTitle="1. 导歌解析与导演简报"
+          reason="在生成与定稿文字分镜前，请先确认第 1 步的音乐乐段划分与导演创作简报（风格、材质、色板将直接约束全片分镜）。"
+          canQuickLockPrev={musicReady}
+          busyAction={busyAction}
+          onGoToRequired={() => onGoToStep(1)}
+          onQuickLockPrev={musicReady ? () => onToggleStageLock(1, true) : undefined}
+          onOpenAutopilot={onOpenAutopilot}
+        />
+      )
+    }
+
+    const step2Locked = effectiveLocks.step2.locked || Boolean(storyboard?.approved)
+    const errorIssues = validation?.issues.filter((i) => i.severity === 'error') ?? []
+    const firstError = errorIssues[0] ?? null
+    const firstErrorShot = firstError?.shot_id
+      ? shots.find((s) => s.id === firstError.shot_id) ?? null
+      : null
+    const selectedIndex = selectedShot ? shots.findIndex((s) => s.id === selectedShot.id) : -1
+    const shotDirty =
+      Boolean(draftShot && selectedShot) &&
+      JSON.stringify(draftShot) !== JSON.stringify(stripResolvedFields(selectedShot!))
+
     return (
-      <div className="flex h-full flex-col overflow-y-auto border-l border-hairline bg-console p-4 text-xs">
-        <div className="mb-3 flex items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-semibold text-ink">2. 文字分镜精修</h2>
-            <p className="text-muted">边听歌边改节奏、文案与转场</p>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={handleAddDefaultShot}
-              className="flex items-center gap-1 rounded border border-hairline bg-elevated px-2 py-1.5 text-ink hover:border-amber-cinema/60"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              加一镜
-            </button>
-            <button
-              type="button"
-              disabled={busyAction !== null || !music}
-              onClick={onGenerateStoryboard}
-              className="flex items-center gap-1 rounded bg-amber-cinema px-2.5 py-1.5 font-semibold text-canvas hover:brightness-110 disabled:opacity-45"
-            >
-              <Cpu className="h-3.5 w-3.5" />
-              {busyAction === 'generate' ? '生成中...' : '千问重跑'}
-            </button>
-          </div>
-        </div>
-
-        {/* Validation Status Banner */}
-        {validation && (
-          <div
-            className={`mb-3 rounded border p-2.5 ${
-              validation.valid && validation.warning_count === 0
-                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                : validation.valid
-                  ? 'border-amber-cinema/40 bg-amber-cinema/10 text-amber-cinema'
-                  : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
-            }`}
-          >
-            <div className="flex items-center justify-between font-medium">
-              <span className="flex items-center gap-1.5">
-                {validation.valid ? (
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                ) : (
-                  <AlertTriangle className="h-3.5 w-3.5" />
-                )}
-                校验：{validation.error_count} 错误 · {validation.warning_count} 提醒
-              </span>
-              <span className="mono-num">
-                踩拍率 {(validation.beat_alignment_ratio * 100).toFixed(0)}%
-              </span>
+      <div className="flex h-full min-h-0 flex-col border-l border-hairline bg-console text-xs">
+        {/* Top Action Header */}
+        <div className="shrink-0 space-y-2 border-b border-hairline px-4 py-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-ink">2. 文字分镜精修</h2>
+              <p className="text-[11px] text-muted">
+                共 {shots.length} 镜 ·{' '}
+                {validation
+                  ? `踩拍 ${(validation.beat_alignment_ratio * 100).toFixed(0)}%`
+                  : '待生成'}
+              </p>
             </div>
-            {validation.issues.length > 0 && (
-              <ul className="mt-1.5 max-h-20 space-y-0.5 overflow-y-auto text-[11px] text-ink/85">
-                {validation.issues.slice(0, 6).map((iss, idx) => (
-                  <li key={idx}>• {iss.message}</li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-
-        {/* Storyboard Approval Bar */}
-        {shots.length > 0 &&
-          (storyboard?.approved ? (
-            <div className="mb-3 space-y-2 rounded border border-emerald-500/40 bg-emerald-500/10 p-2.5">
-              <div className="flex items-center justify-between gap-2 text-emerald-300">
-                <span className="flex items-center gap-1.5 font-medium">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  文字分镜已确认定稿
-                </span>
-                {storyboard.approved_at && (
-                  <span className="mono-num text-[10px] text-emerald-200/80">
-                    {formatShortTime(storyboard.approved_at)}
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5">
+              {shots.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => onGoToStep(3)}
-                  className="flex flex-1 items-center justify-center gap-1 rounded bg-emerald-500 py-1.5 text-xs font-semibold text-canvas hover:brightness-110"
+                  onClick={onOpenRefLibrary}
+                  title="千问推荐全片参考图与本地向量图库匹配"
+                  className="flex items-center gap-1 rounded border border-blue-400/45 bg-blue-500/15 px-2.5 py-1.5 text-[11px] font-medium text-blue-200 hover:bg-blue-500/25"
                 >
-                  前往第 3 步：关键帧
-                  <ArrowRight className="h-3.5 w-3.5" />
+                  <Database className="h-3.5 w-3.5" />
+                  参考图库
                 </button>
-                <button
-                  type="button"
-                  disabled={busyAction !== null}
-                  onClick={() => onApproveStoryboard(false, false)}
-                  title="撤销定稿标记，继续修改分镜"
-                  className="flex items-center gap-1 rounded border border-hairline bg-canvas px-2.5 py-1.5 text-[11px] text-muted hover:text-ink disabled:opacity-45"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  撤回定稿
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="mb-3 space-y-1.5 rounded border border-hairline bg-canvas p-2.5">
+              )}
               <button
                 type="button"
-                disabled={busyAction !== null}
-                onClick={handleConfirmStoryboard}
-                className="flex w-full items-center justify-center gap-1.5 rounded bg-emerald-500 py-2 text-xs font-semibold text-canvas hover:brightness-110 disabled:opacity-45"
+                disabled={step2Locked || busyAction !== null || !music}
+                onClick={shots.length > 0 ? onOpenStoryboardRegen : onGenerateStoryboard}
+                className="flex items-center gap-1 rounded bg-amber-cinema px-2.5 py-1.5 text-[11px] font-semibold text-canvas hover:brightness-110 disabled:opacity-45"
               >
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                {busyAction === 'approve_storyboard'
-                  ? '正在确认定稿...'
-                  : '确认文字分镜，进入下一步（关键帧）'}
-                <ArrowRight className="h-3.5 w-3.5" />
+                <Cpu className="h-3.5 w-3.5" />
+                {busyAction === 'generate' ? '生成中...' : shots.length > 0 ? '千问重跑' : '生成分镜'}
               </button>
-              {validation && validation.error_count > 0 && (
-                <p className="text-[11px] text-amber-cinema">
-                  当前有 {validation.error_count} 处时间轴错误，建议修正后再定稿。
-                </p>
+            </div>
+          </div>
+
+          {/* Compact Validation Pill */}
+          {validation && (
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setValidationModalOpen(true)}
+                className={`flex flex-1 items-center justify-between rounded border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                  errorIssues.length > 0
+                    ? 'border-rose-500/45 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
+                    : validation.warning_count > 0
+                      ? 'border-amber-cinema/40 bg-amber-cinema/10 text-amber-cinema hover:bg-amber-cinema/20'
+                      : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                }`}
+              >
+                <span className="flex items-center gap-1.5 truncate">
+                  {errorIssues.length === 0 ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {errorIssues.length > 0
+                      ? `${errorIssues.length} 处阻断错误：${firstError?.message}`
+                      : validation.warning_count > 0
+                        ? `0 错误 · ${validation.warning_count} 条提醒（点击查看）`
+                        : '时间轴与分镜规范校验全部通过'}
+                  </span>
+                </span>
+                <span className="shrink-0 text-[10px] underline">明细</span>
+              </button>
+
+              {firstErrorShot && errorIssues.length > 0 && (
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectShotId(firstErrorShot.id)
+                      onSeek(firstErrorShot.start_s)
+                    }}
+                    title="定位问题镜头"
+                    className="rounded border border-hairline bg-canvas p-1.5 text-amber-cinema hover:border-amber-cinema"
+                  >
+                    <Crosshair className="h-3.5 w-3.5" />
+                  </button>
+                  {shots.length > 1 && !step2Locked && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleDeleteShot(firstErrorShot.id)}
+                      title="删除问题镜头"
+                      className="rounded border border-rose-500/40 bg-rose-500/15 p-1.5 text-rose-200 hover:bg-rose-500/25 disabled:opacity-45"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               )}
             </div>
-          ))}
+          )}
+        </div>
 
-        {draftShot ? (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between rounded border border-hairline bg-canvas px-3 py-2">
-              <span className="mono-num font-semibold text-amber-cinema">
-                镜头 #{String(draftShot.index).padStart(2, '0')} ({draftShot.id})
-              </span>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={handleSplitShot}
-                  title="在播放头或中点拆分为两镜"
-                  className="rounded p-1 text-muted hover:bg-elevated hover:text-ink"
-                >
-                  <Scissors className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleMergeWithNext}
-                  title="与下一镜合并"
-                  className="rounded p-1 text-muted hover:bg-elevated hover:text-ink"
-                >
-                  <Combine className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDeleteShot}
-                  disabled={shots.length <= 1}
-                  title="删除该镜"
-                  className="rounded p-1 text-muted hover:bg-rose-500/20 hover:text-rose-300 disabled:opacity-35"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
+        {/* Scrollable Primary Shot Editor */}
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+          {step2Locked && (
+            <div className="flex items-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-[11px] text-emerald-200">
+              <Lock className="h-3.5 w-3.5 shrink-0" />
+              <span>第 2 步文字分镜已锁定；如需增删或改写分镜，请先在下方点击「解锁修改」。</span>
             </div>
+          )}
 
-            {/* Timing & Beat Snap */}
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="mb-1 block text-muted">开始时间 (秒)</label>
-                <div className="flex gap-1">
-                  <input
-                    type="number"
-                    step="0.05"
-                    value={draftShot.start_s}
-                    onChange={(e) =>
-                      setDraftShot({ ...draftShot, start_s: Number(e.target.value) })
-                    }
-                    className="mono-num w-full rounded border border-hairline bg-canvas px-2 py-1.5 text-ink focus:border-amber-cinema focus:outline-none"
-                  />
+          {shots.length > 0 && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={selectedIndex <= 0}
+                onClick={() => {
+                  const prev = shots[selectedIndex - 1]
+                  if (prev) {
+                    onSelectShotId(prev.id)
+                    onSeek(prev.start_s)
+                  }
+                }}
+                title="上一镜"
+                className="rounded border border-hairline bg-canvas p-1.5 text-muted hover:border-amber-cinema/60 hover:text-ink disabled:opacity-35"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+              <select
+                aria-label="选择分镜镜头"
+                value={selectedShot?.id ?? ''}
+                onChange={(e) => {
+                  const target = shots.find((s) => s.id === e.target.value)
+                  if (target) {
+                    onSelectShotId(target.id)
+                    onSeek(target.start_s)
+                  }
+                }}
+                className="min-w-0 flex-1 rounded border border-hairline bg-canvas px-2.5 py-1.5 text-xs text-ink focus:border-amber-cinema focus:outline-none"
+              >
+                {shots.map((s) => {
+                  const hasErr = validation?.issues.some(
+                    (iss) => iss.shot_id === s.id && iss.severity === 'error',
+                  )
+                  return (
+                    <option key={s.id} value={s.id}>
+                      {hasErr ? '⚠ ' : ''}#{String(s.index).padStart(2, '0')} ({s.start_s.toFixed(1)}–
+                      {s.end_s.toFixed(1)}s) {s.visual_desc.slice(0, 22)}
+                    </option>
+                  )
+                })}
+              </select>
+              <button
+                type="button"
+                disabled={selectedIndex < 0 || selectedIndex >= shots.length - 1}
+                onClick={() => {
+                  const next = shots[selectedIndex + 1]
+                  if (next) {
+                    onSelectShotId(next.id)
+                    onSeek(next.start_s)
+                  }
+                }}
+                title="下一镜"
+                className="rounded border border-hairline bg-canvas p-1.5 text-muted hover:border-amber-cinema/60 hover:text-ink disabled:opacity-35"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={step2Locked || busyAction !== null}
+                onClick={handleAddDefaultShot}
+                title="加一镜或自动拆分"
+                className="flex shrink-0 items-center gap-1 rounded border border-hairline bg-elevated px-2 py-1.5 text-[11px] text-ink hover:border-amber-cinema/60 disabled:opacity-45"
+              >
+                <Plus className="h-3 w-3" />
+                加镜
+              </button>
+            </div>
+          )}
+
+          {draftShot ? (
+            <div className="space-y-3 rounded-lg border border-hairline bg-canvas p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="mono-num font-semibold text-amber-cinema">
+                    镜头 #{String(draftShot.index).padStart(2, '0')}
+                  </span>
+                  <span className="mono-num text-[11px] text-muted">
+                    {draftShot.start_s.toFixed(2)}s – {draftShot.end_s.toFixed(2)}s
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    title="吸附最近节拍"
-                    onClick={() =>
-                      setDraftShot({ ...draftShot, start_s: snapNearestBeat(draftShot.start_s) })
-                    }
-                    className="rounded border border-hairline bg-elevated px-2 text-muted hover:text-amber-cinema"
+                    disabled={step2Locked}
+                    onClick={() => void handleSplitShot()}
+                    title="拆分两镜"
+                    className="rounded border border-hairline bg-console p-1 text-muted hover:text-ink disabled:opacity-35"
                   >
-                    <Magnet className="h-3.5 w-3.5" />
+                    <Scissors className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={step2Locked || shots.length <= 1}
+                    onClick={() => void handleDeleteShot()}
+                    title="删除当前镜"
+                    className="rounded border border-hairline bg-console p-1 text-muted hover:text-rose-300 disabled:opacity-35"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShotAdvancedOpen(true)}
+                    className="flex items-center gap-1 rounded border border-amber-cinema/45 bg-amber-cinema/10 px-2 py-1 text-[11px] font-medium text-amber-cinema hover:bg-amber-cinema/20"
+                  >
+                    <SlidersHorizontal className="h-3 w-3" />
+                    参数与转场
                   </button>
                 </div>
               </div>
 
-              <div>
-                <label className="mb-1 block text-muted">结束时间 (秒)</label>
-                <div className="flex gap-1">
-                  <input
-                    type="number"
-                    step="0.05"
-                    value={draftShot.end_s}
-                    onChange={(e) =>
-                      setDraftShot({ ...draftShot, end_s: Number(e.target.value) })
-                    }
-                    className="mono-num w-full rounded border border-hairline bg-canvas px-2 py-1.5 text-ink focus:border-amber-cinema focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    title="吸附最近节拍"
-                    onClick={() =>
-                      setDraftShot({ ...draftShot, end_s: snapNearestBeat(draftShot.end_s) })
-                    }
-                    className="rounded border border-hairline bg-elevated px-2 text-muted hover:text-amber-cinema"
-                  >
-                    <Magnet className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-muted">画面分镜描写</label>
-              <textarea
-                rows={4}
-                value={draftShot.visual_desc}
-                onChange={(e) => setDraftShot({ ...draftShot, visual_desc: e.target.value })}
-                className="w-full rounded border border-hairline bg-canvas px-2.5 py-1.5 leading-relaxed text-ink focus:border-amber-cinema focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="mb-1 block text-muted">对应歌词 / 段落提示</label>
-              <input
-                type="text"
-                value={draftShot.lyric}
-                onChange={(e) => setDraftShot({ ...draftShot, lyric: e.target.value })}
-                className="w-full rounded border border-hairline bg-canvas px-2.5 py-1.5 text-ink focus:border-amber-cinema focus:outline-none"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="mb-1 block text-muted">景别</label>
-                <select
-                  value={draftShot.shot_size}
-                  onChange={(e) => setDraftShot({ ...draftShot, shot_size: e.target.value })}
-                  className="w-full rounded border border-hairline bg-canvas px-2 py-1.5 text-ink focus:border-amber-cinema focus:outline-none"
-                >
-                  {Object.entries(SHOT_SIZE_LABELS).map(([k, lbl]) => (
-                    <option key={k} value={k}>
-                      {lbl}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-muted">运镜方式</label>
-                <select
-                  value={draftShot.camera_move}
-                  onChange={(e) => setDraftShot({ ...draftShot, camera_move: e.target.value })}
-                  className="w-full rounded border border-hairline bg-canvas px-2 py-1.5 text-ink focus:border-amber-cinema focus:outline-none"
-                >
-                  {Object.entries(CAMERA_MOVE_LABELS).map(([k, lbl]) => (
-                    <option key={k} value={k}>
-                      {lbl}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="mb-1 block text-muted">入镜转场</label>
-                <select
-                  value={draftShot.transition_in.type}
-                  onChange={(e) =>
-                    setDraftShot({
-                      ...draftShot,
-                      transition_in: {
-                        ...draftShot.transition_in,
-                        type: e.target.value as TransitionType,
-                        duration_s: e.target.value === 'cut' ? 0 : 0.35,
-                      },
-                    })
-                  }
-                  className="w-full rounded border border-hairline bg-canvas px-2 py-1.5 text-ink focus:border-amber-cinema focus:outline-none"
-                >
-                  {Object.entries(TRANSITION_LABELS).map(([k, lbl]) => (
-                    <option key={k} value={k}>
-                      {lbl}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-muted">出镜转场</label>
-                <select
-                  value={draftShot.transition_out.type}
-                  onChange={(e) =>
-                    setDraftShot({
-                      ...draftShot,
-                      transition_out: {
-                        ...draftShot.transition_out,
-                        type: e.target.value as TransitionType,
-                        duration_s: e.target.value === 'cut' ? 0 : 0.35,
-                      },
-                    })
-                  }
-                  className="w-full rounded border border-hairline bg-canvas px-2 py-1.5 text-ink focus:border-amber-cinema focus:outline-none"
-                >
-                  {Object.entries(TRANSITION_LABELS).map(([k, lbl]) => (
-                    <option key={k} value={k}>
-                      {lbl}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {/* Keyframe strategy preview */}
-            <div className="space-y-2 rounded border border-hairline bg-canvas p-2.5">
-              <div className="flex items-center justify-between gap-2 font-medium text-ink">
-                <span>生图与生视频方式</span>
-                <span
-                  title={formatVideoStrategyTooltip(
-                    draftShot.keyframe_strategy.count,
-                    draftShot.keyframe_strategy.video_mode,
-                  )}
-                  className="cursor-help text-amber-cinema"
-                >
+              {/* Parameter summary chips */}
+              <div className="flex flex-wrap gap-1.5 text-[10px]">
+                <span className="rounded bg-console px-2 py-0.5 text-ink">
+                  {SHOT_SIZE_LABELS[draftShot.shot_size] || draftShot.shot_size}
+                </span>
+                <span className="rounded bg-console px-2 py-0.5 text-ink">
+                  {CAMERA_MOVE_LABELS[draftShot.camera_move] || draftShot.camera_move}
+                </span>
+                <span className="rounded bg-console px-2 py-0.5 text-muted">
+                  入 {TRANSITION_LABELS[draftShot.transition_in.type] || draftShot.transition_in.type} / 出{' '}
+                  {TRANSITION_LABELS[draftShot.transition_out.type] || draftShot.transition_out.type}
+                </span>
+                <span className="rounded bg-violet-500/15 px-2 py-0.5 text-violet-200">
                   {formatVideoStrategyBadge(
                     draftShot.keyframe_strategy.count,
                     draftShot.keyframe_strategy.video_mode,
                   )}
                 </span>
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <select
-                  value={draftShot.keyframe_strategy.count}
-                  onChange={(e) =>
-                    setDraftShot({
-                      ...draftShot,
-                      keyframe_strategy: {
-                        ...draftShot.keyframe_strategy,
-                        count: Number(e.target.value),
-                      },
-                    })
-                  }
-                  className="rounded border border-hairline bg-console px-2 py-1 text-ink"
-                >
-                  <option value={1}>1张关键帧（仅画开头图）</option>
-                  <option value={2}>2张关键帧（画开头 + 结尾图）</option>
-                  <option value={3}>3张关键帧（多段关键帧）</option>
-                  <option value={4}>4张关键帧（多段精细关键帧）</option>
-                </select>
-                <select
-                  value={draftShot.keyframe_strategy.video_mode}
-                  onChange={(e) =>
-                    setDraftShot({
-                      ...draftShot,
-                      keyframe_strategy: {
-                        ...draftShot.keyframe_strategy,
-                        video_mode: e.target.value as 't2v' | 'i2v' | 'fl2v',
-                      },
-                    })
-                  }
-                  className="rounded border border-hairline bg-console px-2 py-1 text-ink"
-                >
-                  <option value="i2v">{VIDEO_MODE_META.i2v.selectLabel}</option>
-                  <option value="fl2v">{VIDEO_MODE_META.fl2v.selectLabel}</option>
-                  <option value="t2v">{VIDEO_MODE_META.t2v.selectLabel}</option>
-                </select>
-              </div>
-              <p className="text-[11px] leading-relaxed text-muted">
-                {VIDEO_MODE_META[draftShot.keyframe_strategy.video_mode]?.description}
-              </p>
-              <input
-                type="text"
-                placeholder="关键帧数量决策依据..."
-                value={draftShot.keyframe_strategy.rationale}
-                onChange={(e) =>
-                  setDraftShot({
-                    ...draftShot,
-                    keyframe_strategy: {
-                      ...draftShot.keyframe_strategy,
-                      rationale: e.target.value,
-                    },
-                  })
-                }
-                className="w-full rounded border border-hairline bg-console px-2 py-1 text-[11px] text-muted focus:text-ink focus:outline-none"
-              />
-            </div>
 
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={handleSaveSingleShot}
-              className="flex w-full items-center justify-center gap-1.5 rounded bg-amber-cinema py-2 font-semibold text-canvas hover:brightness-110 disabled:opacity-50"
-            >
-              <Save className="h-3.5 w-3.5" />
-              {busyAction === 'save' ? '保存中...' : '保存镜头修改'}
-            </button>
-          </div>
-        ) : (
-          <div className="rounded border border-dashed border-hairline bg-canvas p-6 text-center text-muted">
-            点击下方时间轴里的任意分镜卡片，或先点击上方「千问重跑」生成文字分镜。
-          </div>
-        )}
+              <div>
+                <label className="mb-1 block text-muted">画面分镜描写</label>
+                <textarea
+                  rows={5}
+                  disabled={step2Locked}
+                  value={draftShot.visual_desc}
+                  onChange={(e) => setDraftShot({ ...draftShot, visual_desc: e.target.value })}
+                  className="w-full resize-y rounded border border-hairline bg-console px-2.5 py-2 leading-relaxed text-ink focus:border-amber-cinema focus:outline-none disabled:opacity-55"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-muted">对应歌词 / 段落提示</label>
+                <input
+                  type="text"
+                  disabled={step2Locked}
+                  value={draftShot.lyric}
+                  onChange={(e) => setDraftShot({ ...draftShot, lyric: e.target.value })}
+                  className="w-full rounded border border-hairline bg-console px-2.5 py-1.5 text-ink focus:border-amber-cinema focus:outline-none disabled:opacity-55"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={step2Locked || busyAction !== null || !shotDirty}
+                onClick={() => void handleSaveSingleShot()}
+                className={`flex w-full items-center justify-center gap-1.5 rounded py-2 font-semibold transition disabled:opacity-45 ${
+                  shotDirty
+                    ? 'bg-amber-cinema text-canvas hover:brightness-110'
+                    : 'border border-hairline bg-console text-muted'
+                }`}
+              >
+                <Save className="h-3.5 w-3.5" />
+                {busyAction === 'save' ? '保存中...' : shotDirty ? '保存镜头修改' : '当前镜头已保存'}
+              </button>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-dashed border-hairline bg-canvas p-8 text-center text-muted">
+              当前暂无分镜脚本，点击上方「生成分镜」或直接使用右侧「AI 全自动委托」。
+            </div>
+          )}
+        </div>
+
+        <StageLockFooter
+          step={2}
+          nextStepLabel="第 3 步关键帧"
+          lockInfo={effectiveLocks.step2}
+          stageLocks={effectiveLocks}
+          readinessSummary={
+            shots.length > 0
+              ? `共 ${shots.length} 镜 · ${errorIssues.length} 阻断错误`
+              : '尚无分镜'
+          }
+          canLock={shots.length > 0 && errorIssues.length === 0}
+          blockReason={
+            shots.length === 0
+              ? '请先生成分镜'
+              : errorIssues.length > 0
+                ? `需先修复 ${errorIssues.length} 处错误`
+                : null
+          }
+          busyAction={busyAction}
+          onToggleLock={async (locked) => {
+            if (locked && shotDirty) {
+              await handleSaveSingleShot()
+            }
+            await onToggleStageLock(2, locked)
+          }}
+          onGoToStep={onGoToStep}
+          onOpenAutopilot={onOpenAutopilot}
+        />
+
+        <ShotAdvancedModal
+          open={shotAdvancedOpen}
+          shot={draftShot}
+          beats={music?.beats ?? []}
+          canMergeNext={selectedIndex >= 0 && selectedIndex < shots.length - 1}
+          locked={step2Locked}
+          busyAction={busyAction}
+          onClose={() => setShotAdvancedOpen(false)}
+          onSaveShot={saveUpdatedShot}
+          onMergeWithNext={handleMergeWithNext}
+        />
+
+        <ValidationIssuesModal
+          open={validationModalOpen}
+          validation={validation}
+          shots={shots}
+          busyAction={busyAction}
+          onClose={() => setValidationModalOpen(false)}
+          onLocateShot={(s) => {
+            onSelectShotId(s.id)
+            onSeek(s.start_s)
+          }}
+          onDeleteShot={handleDeleteShot}
+        />
       </div>
     )
   }
 
-  // Step 3: Dedicated Keyframe Planning & Prompt Workbench
+  // =====================================================================
+  // STEP 3: Keyframes (Gate + 3-Column Workbench)
+  // =====================================================================
   if (step === 3) {
+    if (!effectiveLocks.step2.locked && !storyboard?.approved) {
+      const canLockPrev =
+        effectiveLocks.step1.locked &&
+        shots.length > 0 &&
+        (validation?.error_count ?? 0) === 0
+      return (
+        <StageGateBanner
+          currentStep={3}
+          requiredStep={2}
+          requiredTitle="2. 文字分镜精修"
+          reason="在进入关键帧规划与生图前，请先确认锁定第 2 步文字分镜定稿（确保时间轴与画面描述不再大幅改动）。"
+          canQuickLockPrev={canLockPrev}
+          busyAction={busyAction}
+          onGoToRequired={() => onGoToStep(2)}
+          onQuickLockPrev={canLockPrev ? () => onToggleStageLock(2, true) : undefined}
+          onOpenAutopilot={onOpenAutopilot}
+        />
+      )
+    }
+
     return (
       <KeyframeWorkbenchPanel
         projectSlug={project.slug}
         aspectRatio={brief.aspect_ratio || project.aspect_ratio}
         storyboard={storyboard}
+        stageLocks={effectiveLocks}
         shots={shots}
         selectedShot={selectedShot}
         noProtagonist={brief.no_protagonist}
@@ -1530,6 +1123,8 @@ export function InspectorPanel({
         onUploadKeyframeReference={onUploadKeyframeReference}
         onSearchKeyframeReferences={onSearchKeyframeReferences}
         onSelectWebReference={onSelectWebReference}
+        onSelectGalleryReference={onSelectGalleryReference}
+        onOpenRefLibrary={onOpenRefLibrary}
         onUpdateKeyframeReference={onUpdateKeyframeReference}
         onUpscaleKeyframeReference={onUpscaleKeyframeReference}
         onClearKeyframeReference={onClearKeyframeReference}
@@ -1551,16 +1146,38 @@ export function InspectorPanel({
           })
         }
         onPreviewShotInPlayer={onPreviewShotInPlayer}
+        onConfirmAllKeyframes={onConfirmAllKeyframes}
+        onToggleStageLock={onToggleStageLock}
+        onOpenAutopilot={onOpenAutopilot}
       />
     )
   }
 
+  // =====================================================================
+  // STEP 4: Video Generation & Transitions (Gate + Workbench)
+  // =====================================================================
   if (step === 4) {
+    if (!effectiveLocks.step3.locked) {
+      return (
+        <StageGateBanner
+          currentStep={4}
+          requiredStep={3}
+          requiredTitle="3. 关键帧定稿锁定"
+          reason="在渲染动态分镜视频前，请先在第 3 步确认锁定全片关键帧图片（保证 MiniMax H3 图生视频驱动图准确一致）。"
+          canQuickLockPrev={false}
+          busyAction={busyAction}
+          onGoToRequired={() => onGoToStep(3)}
+          onOpenAutopilot={onOpenAutopilot}
+        />
+      )
+    }
+
     return (
       <VideoWorkbenchPanel
         projectSlug={project.slug}
         aspectRatio={brief.aspect_ratio || project.aspect_ratio}
         storyboard={storyboard}
+        stageLocks={effectiveLocks}
         shots={shots}
         selectedShot={selectedShot}
         videoJobs={videoJobs}
@@ -1576,65 +1193,46 @@ export function InspectorPanel({
         onDeleteShotVideo={onDeleteShotVideo}
         onSelectKeyframeImage={onSelectKeyframeImage}
         onOpenVideoPromptCoCreate={onOpenVideoPromptCoCreate}
+        onToggleStageLock={onToggleStageLock}
+        onOpenAutopilot={onOpenAutopilot}
       />
     )
   }
 
-  // Step 5: M1 Progressive File-First Readiness & Export Guide
-  const l1Count = shots.filter((s) => s.media_level === 'L1').length
-  const l2Count = shots.filter((s) => s.media_level === 'L2').length
+  // =====================================================================
+  // STEP 5: Final Export Workbench (Gate + Assembly / Preview / Download)
+  // =====================================================================
   const l3Count = shots.filter((s) => s.media_level === 'L3').length
-  const stepTitles: Record<number, string> = {
-    5: '5. FFmpeg 成片合成导出（即将接入）',
+
+  if (!effectiveLocks.step4.locked) {
+    return (
+      <StageGateBanner
+        currentStep={5}
+        requiredStep={4}
+        requiredTitle="4. 分镜视频生成与转场"
+        reason="请先在第 4 步生成并确认锁定本片视频片段（至少完成 1 镜 L3 成片），再进入最终导出口径汇总。"
+        canQuickLockPrev={effectiveLocks.step3.locked && l3Count > 0}
+        busyAction={busyAction}
+        onGoToRequired={() => onGoToStep(4)}
+        onQuickLockPrev={
+          effectiveLocks.step3.locked && l3Count > 0 ? () => onToggleStageLock(4, true) : undefined
+        }
+        onOpenAutopilot={onOpenAutopilot}
+      />
+    )
   }
 
   return (
-    <div className="flex h-full flex-col overflow-y-auto border-l border-hairline bg-console p-4 text-xs">
-      <h2 className="text-sm font-semibold text-ink">{stepTitles[step]}</h2>
-      <p className="mt-2 leading-relaxed text-muted">
-        当前处于 Milestone 1：左侧播放器已经完整打通 L0 → L3 渐进渲染与实时转场。
-        在 M2/M3 自动生图与生视频队列上线前，你可以直接往项目目录放入参考图、关键帧或视频片段，播放器会热监听并立刻升档展示效果。
-      </p>
-
-      <div className="mt-4 grid grid-cols-3 gap-2 text-center">
-        <div className="rounded border border-blue-500/30 bg-blue-500/10 p-2.5">
-          <div className="text-[11px] text-blue-300">L1 参考图</div>
-          <div className="mono-num mt-1 text-base font-semibold text-ink">{l1Count}</div>
-        </div>
-        <div className="rounded border border-violet-500/30 bg-violet-500/10 p-2.5">
-          <div className="text-[11px] text-violet-300">L2 关键帧</div>
-          <div className="mono-num mt-1 text-base font-semibold text-ink">{l2Count}</div>
-        </div>
-        <div className="rounded border border-emerald-500/30 bg-emerald-500/10 p-2.5">
-          <div className="text-[11px] text-emerald-300">L3 视频</div>
-          <div className="mono-num mt-1 text-base font-semibold text-ink">{l3Count}</div>
-        </div>
-      </div>
-
-      {selectedShot && (
-        <div className="mt-4 space-y-2 rounded border border-hairline bg-canvas p-3">
-          <div className="font-medium text-ink">
-            当前镜头 #{selectedShot.index} ({selectedShot.id}) 约定目录
-          </div>
-          <div className="text-[11px] text-amber-cinema">
-            生成方式：
-            {formatVideoStrategyBadge(
-              selectedShot.keyframe_strategy.count,
-              selectedShot.keyframe_strategy.video_mode,
-            )}
-          </div>
-          <p className="text-[11px] leading-relaxed text-muted">
-            {VIDEO_MODE_META[selectedShot.keyframe_strategy.video_mode]?.description}
-          </p>
-          <p className="text-[11px] text-muted">按以下命名放入文件即自动识别升档：</p>
-          <div className="mono-num space-y-1 text-[11px] text-ink/90">
-            <div>L1 参考图：refs/{selectedShot.id}_ref.jpg</div>
-            <div>L2 首关键帧：keyframes/{selectedShot.id}_kf1.png</div>
-            <div>L2 尾关键帧：keyframes/{selectedShot.id}_kf2.png</div>
-            <div>L3 成片片段：videos/{selectedShot.id}.mp4</div>
-          </div>
-        </div>
-      )}
+    <div className="flex h-full flex-col overflow-hidden border-l border-hairline bg-canvas p-4">
+      <ExportWorkbenchPanel
+        projectSlug={project.slug}
+        aspectRatio={brief.aspect_ratio || project.aspect_ratio}
+        hasAudio={Boolean(project.audio_file)}
+        hasLyrics={Boolean(music?.lyrics?.length)}
+        shots={shots}
+        stageLocks={effectiveLocks}
+        onGoToStep={onGoToStep}
+      />
     </div>
   )
 }

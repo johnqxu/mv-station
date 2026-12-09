@@ -30,6 +30,7 @@ interface ProgressivePlayerProps {
   isPlaying: boolean
   selectedShotId: string | null
   activeVideoJob?: VideoJobState | null
+  compact?: boolean
   audioRef: React.RefObject<HTMLAudioElement>
   onTimeUpdate: (time: number) => void
   onPlayingChange: (playing: boolean) => void
@@ -71,6 +72,7 @@ export function ProgressivePlayer({
   currentTime,
   isPlaying,
   activeVideoJob = null,
+  compact = false,
   audioRef,
   onTimeUpdate,
   onPlayingChange,
@@ -286,7 +288,7 @@ export function ProgressivePlayer({
       : null
 
   return (
-    <div className="flex h-full flex-col justify-between bg-canvas p-3">
+    <div className={`flex h-full flex-col justify-between bg-canvas ${compact ? 'p-2.5' : 'p-3'}`}>
       {/* Hidden Master Audio Element */}
       {audioUrl && (
         <audio
@@ -303,7 +305,11 @@ export function ProgressivePlayer({
       <div className="flex min-h-0 flex-1 items-center justify-center">
         <div
           className={`relative overflow-hidden rounded-md border border-hairline bg-[#07090C] shadow-2xl ${
-            aspectRatio === '9:16' ? 'h-full max-h-full aspect-[9/16]' : 'w-full max-w-[820px] aspect-video'
+            aspectRatio === '9:16'
+              ? 'h-full max-h-full aspect-[9/16]'
+              : compact
+                ? 'w-full max-w-full aspect-video'
+                : 'w-full max-w-[820px] aspect-video'
           }`}
         >
           {/* Ambient stage gradient keyed to energy */}
@@ -389,10 +395,16 @@ export function ProgressivePlayer({
 
                 {/* Text Storyboard Layer (full focus at L0, scrim overlay at L1) */}
                 {(currentShot.media_level === 'L0' || currentShot.media_level === 'L1') && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center px-8 text-center">
+                  <div
+                    className={`absolute inset-0 flex flex-col items-center justify-center text-center ${
+                      compact ? 'px-4' : 'px-8'
+                    }`}
+                  >
                     <p
                       className={`max-w-xl font-medium leading-relaxed text-ink ${
-                        aspectRatio === '9:16' ? 'text-base' : 'text-lg sm:text-xl'
+                        compact || aspectRatio === '9:16'
+                          ? 'text-sm sm:text-base'
+                          : 'text-lg sm:text-xl'
                       }`}
                     >
                       {currentShot.visual_desc}
@@ -442,7 +454,11 @@ export function ProgressivePlayer({
 
           {/* Top HUD: Shot Telemetry & L0-L3 Readiness Badge */}
           {currentShot && (
-            <div className="pointer-events-none absolute left-3 right-3 top-3 flex items-center justify-between text-xs">
+            <div
+              className={`pointer-events-none absolute flex items-center justify-between ${
+                compact ? 'left-2 right-2 top-2 text-[11px]' : 'left-3 right-3 top-3 text-xs'
+              }`}
+            >
               <div className="flex items-center gap-2 rounded border border-white/10 bg-black/60 px-2.5 py-1 backdrop-blur-sm">
                 <span
                   className={`h-2 w-2 rounded-full transition-transform ${
@@ -453,10 +469,14 @@ export function ProgressivePlayer({
                   #{String(currentShot.index).padStart(2, '0')}
                 </span>
                 <span className="text-ink/90">{formatSectionLabel(currentShot.section_id)}</span>
-                <span className="text-muted">·</span>
-                <span className="text-muted">
-                  入镜 {TRANSITION_LABELS[currentShot.transition_in.type] || currentShot.transition_in.type}
-                </span>
+                {!compact && (
+                  <>
+                    <span className="text-muted">·</span>
+                    <span className="text-muted">
+                      入镜 {TRANSITION_LABELS[currentShot.transition_in.type] || currentShot.transition_in.type}
+                    </span>
+                  </>
+                )}
               </div>
 
               <div className="flex items-center gap-2">
@@ -485,11 +505,15 @@ export function ProgressivePlayer({
             currentShot &&
             (currentShot.media_level === 'L2' || currentShot.media_level === 'L3')) ||
             (showLyrics && activeLyric)) && (
-            <div className="pointer-events-none absolute inset-x-4 bottom-3 flex flex-col items-center gap-1.5">
+            <div
+              className={`pointer-events-none absolute flex flex-col items-center gap-1.5 ${
+                compact ? 'inset-x-2 bottom-2' : 'inset-x-4 bottom-3'
+              }`}
+            >
               {showShotText &&
                 currentShot &&
                 (currentShot.media_level === 'L2' || currentShot.media_level === 'L3') && (
-                  <div className="max-w-[92%] rounded border border-white/10 bg-black/70 px-3 py-1.5 text-left shadow-lg backdrop-blur-sm">
+                  <div className="max-w-[94%] rounded border border-white/10 bg-black/70 px-3 py-1.5 text-left shadow-lg backdrop-blur-sm">
                     <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-amber-cinema">
                       <span>{SHOT_SIZE_LABELS[currentShot.shot_size] || currentShot.shot_size}</span>
                       <span className="text-muted">·</span>
@@ -509,14 +533,22 @@ export function ProgressivePlayer({
                         </span>
                       )}
                     </div>
-                    <p className="mt-0.5 line-clamp-2 text-xs leading-snug text-ink/95 sm:text-[13px]">
+                    <p
+                      className={`mt-0.5 line-clamp-2 leading-snug text-ink/95 ${
+                        compact ? 'text-[11px]' : 'text-xs sm:text-[13px]'
+                      }`}
+                    >
                       {currentShot.visual_desc}
                     </p>
                   </div>
                 )}
 
               {showLyrics && activeLyric && (
-                <div className="rounded bg-black/75 px-3.5 py-1 text-center text-sm font-medium text-ink shadow-lg backdrop-blur-sm">
+                <div
+                  className={`rounded bg-black/75 px-3 py-1 text-center font-medium text-ink shadow-lg backdrop-blur-sm ${
+                    compact ? 'text-xs' : 'text-sm'
+                  }`}
+                >
                   {activeLyric}
                 </div>
               )}
@@ -526,8 +558,14 @@ export function ProgressivePlayer({
       </div>
 
       {/* Transport Controls */}
-      <div className="mt-2.5 grid grid-cols-[1fr_auto_1fr] items-center gap-2 rounded border border-hairline bg-console px-3 py-1.5 text-xs">
-        <div className="flex items-center gap-1.5 justify-self-start">
+      <div
+        className={`rounded border border-hairline bg-console text-xs ${
+          compact
+            ? 'mt-2 flex flex-wrap items-center justify-between gap-1.5 px-2 py-1.5'
+            : 'mt-2.5 grid grid-cols-[1fr_auto_1fr] items-center gap-2 px-3 py-1.5'
+        }`}
+      >
+        <div className="flex items-center gap-1 justify-self-start">
           <button
             type="button"
             onClick={() => jumpShot(-1)}
@@ -560,9 +598,9 @@ export function ProgressivePlayer({
         </div>
 
         {/* Centered Current Section + Time Readout (single canonical HUD) */}
-        <div className="flex items-center justify-center gap-2 whitespace-nowrap justify-self-center">
+        <div className="flex items-center justify-center gap-1.5 whitespace-nowrap justify-self-center">
           {activeSection && (
-            <span className="flex items-center gap-1.5 rounded-full border border-hairline bg-canvas px-2 py-0.5 text-[11px] font-medium text-ink">
+            <span className="flex items-center gap-1 rounded-full border border-hairline bg-canvas px-2 py-0.5 text-[11px] font-medium text-ink">
               <span
                 className="h-2 w-2 shrink-0 rounded-full"
                 style={{ backgroundColor: sectionColor(activeSection.label) }}
@@ -573,16 +611,20 @@ export function ProgressivePlayer({
           <span className="mono-num text-sm font-semibold text-amber-cinema">
             {formatTimecode(currentTime)}
           </span>
-          <span className="mono-num rounded bg-canvas px-1.5 py-0.5 text-[11px] text-ink/90">
-            {currentTime.toFixed(1)}s
-          </span>
-          <span className="mono-num hidden text-muted md:inline">
-            / {formatTimecode(music?.duration_s || 0)}
-          </span>
+          {!compact && (
+            <>
+              <span className="mono-num rounded bg-canvas px-1.5 py-0.5 text-[11px] text-ink/90">
+                {currentTime.toFixed(1)}s
+              </span>
+              <span className="mono-num hidden text-muted md:inline">
+                / {formatTimecode(music?.duration_s || 0)}
+              </span>
+            </>
+          )}
         </div>
 
-        <div className="flex items-center gap-2 justify-self-end text-muted">
-          {music && (
+        <div className="flex items-center gap-1 justify-self-end text-muted">
+          {!compact && music && (
             <span className="mono-num hidden xl:inline">
               BPM {music.bpm.toFixed(1)} · {music.sections.length} 段
             </span>
@@ -596,11 +638,12 @@ export function ProgressivePlayer({
             }`}
           >
             <FileText className="h-3.5 w-3.5" />
-            分镜文案
+            {compact ? '文案' : '分镜文案'}
           </button>
           <button
             type="button"
             onClick={() => setShowLyrics((v) => !v)}
+            title="显示歌词字幕"
             className={`flex items-center gap-1 rounded px-2 py-1 transition ${
               showLyrics ? 'bg-elevated text-amber-cinema' : 'text-muted hover:text-ink'
             }`}

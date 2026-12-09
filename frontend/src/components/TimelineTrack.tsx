@@ -33,6 +33,16 @@ export function TimelineTrack({
 }: TimelineTrackProps) {
   const waveContainerRef = useRef<HTMLDivElement | null>(null)
   const wsRef = useRef<WaveSurfer | null>(null)
+  const cardRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+
+  useEffect(() => {
+    if (!selectedShotId) return
+    cardRefs.current[selectedShotId]?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'nearest',
+      inline: 'nearest',
+    })
+  }, [selectedShotId, shots.length])
 
   useEffect(() => {
     const container = waveContainerRef.current
@@ -163,10 +173,14 @@ export function TimelineTrack({
             暂无分镜卡片 — 完成左侧音乐解析后，可在右上方点击「用千问生成分镜」或手动新增镜头
           </div>
         ) : (
-          shots.map((shot) => {
+          shots.map((shot, sIdx) => {
             const selected = shot.id === selectedShotId
             const playingNow = shot.id === activeByTimeId
             const meta = MEDIA_LEVEL_META[shot.media_level]
+            const prevEnd = sIdx > 0 ? shots[sIdx - 1].end_s : 0
+            const hasOverlap = sIdx > 0 && shot.start_s < prevEnd - 0.05
+            const exceedsAudio = Boolean(music && shot.end_s > music.duration_s + 0.5)
+            const hasTimelineIssue = hasOverlap || exceedsAudio
             const dur = Math.max(0.1, shot.end_s - shot.start_s)
             const cardWidth = Math.max(152, Math.min(270, Math.round(dur * 42)))
             const thumbUrls =
@@ -186,6 +200,9 @@ export function TimelineTrack({
             return (
               <button
                 key={shot.id}
+                ref={(el) => {
+                  cardRefs.current[shot.id] = el
+                }}
                 type="button"
                 onClick={() => {
                   onSelectShot(shot)
@@ -193,14 +210,18 @@ export function TimelineTrack({
                 }}
                 style={{
                   width: `${cardWidth}px`,
-                  borderTopColor: meta.borderHex,
+                  borderTopColor: hasTimelineIssue ? '#F43F5E' : meta.borderHex,
                 }}
                 className={`group relative flex shrink-0 flex-col justify-between overflow-hidden rounded border border-t-[3px] p-2 text-left transition ${
                   selected
-                    ? 'border-amber-cinema bg-elevated shadow-md'
-                    : playingNow
-                      ? 'border-amber-cinema/50 bg-elevated/70'
-                      : 'border-hairline bg-canvas hover:border-slate-600'
+                    ? hasTimelineIssue
+                      ? 'border-rose-400 bg-rose-950/35 shadow-md'
+                      : 'border-amber-cinema bg-elevated shadow-md'
+                    : hasTimelineIssue
+                      ? 'border-rose-500/60 bg-rose-950/20 hover:border-rose-400'
+                      : playingNow
+                        ? 'border-amber-cinema/50 bg-elevated/70'
+                        : 'border-hairline bg-canvas hover:border-slate-600'
                 }`}
               >
                 {hasThumb && (
@@ -232,6 +253,11 @@ export function TimelineTrack({
                 <div className="relative z-10 flex w-full items-center justify-between gap-1 text-[11px]">
                   <span className="mono-num font-semibold text-amber-cinema">
                     #{String(shot.index).padStart(2, '0')}
+                    {hasTimelineIssue && (
+                      <span className="ml-1 rounded bg-rose-500/25 px-1 text-[9px] text-rose-200">
+                        {hasOverlap ? '重叠' : '越界'}
+                      </span>
+                    )}
                   </span>
                   <span className="mono-num text-ink/80">
                     {shot.start_s.toFixed(1)}–{shot.end_s.toFixed(1)}s

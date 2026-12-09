@@ -1,6 +1,6 @@
 """Storyboard CRUD, variant switching, Qwen4 generation, validation, diff, and eval logs."""
 
-from typing import Any
+from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
@@ -9,10 +9,15 @@ from mv_studio.core.diff_engine import compare_variants, compute_variant_metrics
 from mv_studio.core.validator import validate_storyboard
 from mv_studio.core.workspace import WorkspaceManager, utc_now_iso
 from mv_studio.providers.base import LLMProvider
-from mv_studio.providers.storyboard_generator import generate_storyboard_with_llm
+from mv_studio.providers.keyframe_planner import auto_confirm_existing_keyframes
+from mv_studio.providers.storyboard_generator import (
+    cocreate_storyboard_regen_turn,
+    generate_storyboard_with_llm,
+)
 from mv_studio.schemas import (
     EvalLogEntry,
     Shot,
+    StoryboardCoCreateSession,
     StoryboardDocument,
     resolve_shot_media_level,
 )
@@ -32,6 +37,18 @@ class GenerateStoryboardPayload(BaseModel):
     model: str | None = None
     activate: bool = True
     snap_beats: bool = True
+    director_feedback: str | None = None
+    target_section_ids: list[str] | None = None
+    reference_current_storyboard: bool = True
+
+
+class StoryboardCoCreateTurnPayload(BaseModel):
+    message: str
+    current_director_feedback: str | None = None
+    current_scope: Literal["all", "sections"] | None = None
+    current_target_section_ids: list[str] | None = None
+    current_pacing_note: str | None = None
+    model: str | None = None
 
 
 class ApproveStoryboardPayload(BaseModel):
@@ -180,6 +197,9 @@ async def generate_storyboard(
             variant_id=req.variant_id,
             model=req.model,
             snap_beats=req.snap_beats,
+            director_feedback=req.director_feedback,
+            target_section_ids=req.target_section_ids,
+            reference_current_storyboard=req.reference_current_storyboard,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -188,6 +208,69 @@ async def generate_storyboard(
 
     saved = workspace.save_variant(slug, doc, activate=req.activate)
     return _enrich_storyboard(workspace, slug, saved)
+
+
+@router.get("/storyboard/cocreate")
+async def get_storyboard_cocreate_session(
+    slug: str,
+    workspace: WorkspaceManager = Depends(get_workspace),
+) -> StoryboardCoCreateSession:
+    try:
+        workspace.get_project(slug)
+        return workspace.load_storyboard_cocreate(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/storyboard/cocreate")
+async def post_storyboard_cocreate_turn(
+    slug: str,
+    payload: StoryboardCoCreateTurnPayload,
+    workspace: WorkspaceManager = Depends(get_workspace),
+    llm: LLMProvider = Depends(get_llm_provider),
+):
+    try:
+        workspace.get_project(slug)
+        session, reply_msg, updated_fields, used_model = await cocreate_storyboard_regen_turn(
+            workspace=workspace,
+            llm=llm,
+            slug=slug,
+            user_message=payload.message,
+            current_director_feedback=payload.current_director_feedback,
+            current_scope=payload.current_scope,
+            current_target_section_ids=payload.current_target_section_ids,
+            current_pacing_note=payload.current_pacing_note,
+            model=payload.model,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"与千问共创分镜方案失败：{exc}") from exc
+
+    return {
+        "session": session,
+        "reply": reply_msg,
+        "updated_fields": updated_fields,
+        "draft_director_feedback": session.draft_director_feedback,
+        "draft_scope": session.draft_scope,
+        "draft_target_section_ids": session.draft_target_section_ids,
+        "draft_pacing_note": session.draft_pacing_note,
+        "model": used_model,
+    }
+
+
+@router.delete("/storyboard/cocreate")
+async def delete_storyboard_cocreate_session(
+    slug: str,
+    workspace: WorkspaceManager = Depends(get_workspace),
+) -> StoryboardCoCreateSession:
+    try:
+        workspace.get_project(slug)
+        return workspace.clear_storyboard_cocreate(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.post("/storyboard/validate")
@@ -210,7 +293,7 @@ async def approve_active_storyboard(
 ):
     req = payload or ApproveStoryboardPayload()
     try:
-        workspace.get_project(slug)
+        cfg = workspace.get_project(slug)
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -220,10 +303,42 @@ async def approve_active_storyboard(
     if req.approved and not doc.shots:
         raise HTTPException(status_code=400, detail="分镜脚本为空，无法确认定稿。")
 
-    doc.approved = req.approved
-    doc.approved_at = utc_now_iso() if req.approved else None
-    saved = workspace.save_variant(slug, doc, activate=True)
-    return _enrich_storyboard(workspace, slug, saved)
+    # Maintain backward compatibility while keeping stage_locks in sync.
+    if req.approved and not cfg.stage_locks.step1.locked:
+        if workspace.load_music_structure(slug) is not None:
+            workspace.set_stage_lock(slug, 1, True, locked_by="director", unlock_downstream=False)
+
+    updated_cfg, saved = workspace.set_stage_lock(
+        slug=slug,
+        step=2,
+        locked=req.approved,
+        locked_by="director",
+        unlock_downstream=True,
+    )
+    return {
+        **_enrich_storyboard(workspace, slug, saved),
+        "project": updated_cfg,
+    }
+
+
+@router.post("/keyframes/confirm-all")
+async def confirm_all_keyframes(
+    slug: str,
+    workspace: WorkspaceManager = Depends(get_workspace),
+):
+    try:
+        workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    doc, confirmed_count = auto_confirm_existing_keyframes(workspace, slug)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="当前项目尚无生效分镜脚本。")
+
+    return {
+        **_enrich_storyboard(workspace, slug, doc),
+        "confirmed_count": confirmed_count,
+    }
 
 
 @router.get("/diff")

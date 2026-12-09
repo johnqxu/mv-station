@@ -25,6 +25,19 @@ export interface ModeConfig {
   prompt_guidance: string
 }
 
+export interface StageLockInfo {
+  locked: boolean
+  locked_at: string | null
+  locked_by: 'director' | 'autopilot' | null
+}
+
+export interface StageLocks {
+  step1: StageLockInfo
+  step2: StageLockInfo
+  step3: StageLockInfo
+  step4: StageLockInfo
+}
+
 export interface ProjectConfig {
   schema_version: string
   slug: string
@@ -37,6 +50,7 @@ export interface ProjectConfig {
   active_variant: string | null
   aspect_ratio: '16:9' | '9:16'
   archived?: boolean
+  stage_locks?: StageLocks
   providers: Record<string, string>
 }
 
@@ -255,6 +269,7 @@ export interface StoryboardResponse {
   storyboard: StoryboardDocument | null
   resolved_shots: ResolvedShot[]
   validation: ValidationReport | null
+  project?: ProjectConfig
 }
 
 export interface SectionSnapshot {
@@ -447,6 +462,159 @@ export interface BatchGenerateVideosResponse {
   skipped: Array<{ shot_id: string; reason: string }>
 }
 
+export interface StoryboardCoCreateSession {
+  messages: PromptCoCreateMessage[]
+  draft_director_feedback: string
+  draft_scope: 'all' | 'sections'
+  draft_target_section_ids: string[]
+  draft_pacing_note: string
+  updated_at: string
+  brief_updated_at?: string
+  storyboard_updated_at?: string
+  brief_newer_than_session?: boolean
+  brief_newer_than_storyboard?: boolean
+}
+
+export interface StoryboardCoCreateResponse {
+  session: StoryboardCoCreateSession
+  reply: PromptCoCreateMessage
+  updated_fields: string[]
+  draft_director_feedback: string
+  draft_scope: 'all' | 'sections'
+  draft_target_section_ids: string[]
+  draft_pacing_note: string
+  model: string
+}
+
+export interface GalleryTopicInfo {
+  top: string
+  branch: string
+  topic: string
+  count: number
+  dir_hint: string
+}
+
+export interface GalleryStatusResponse {
+  available: boolean
+  gallery_dir: string
+  total_images: number
+  branches: string[]
+  topics: GalleryTopicInfo[]
+  error?: string
+}
+
+export interface GalleryCandidate {
+  path: string
+  score: number
+  top: string
+  branch: string
+  topic: string
+  name: string
+  width: number
+  height: number
+  preview_url: string
+  noise?: boolean
+}
+
+export type ReferencePlanStatus = 'pending' | 'adopted' | 'rejected' | 'no_match'
+
+export interface ReferencePlanItem {
+  id: string
+  shot_id: string
+  shot_index: number
+  keyframe_id: string
+  label: string
+  role: RefRole
+  reason: string
+  query_zh: string
+  search_keywords: string[]
+  keep_keywords: string[]
+  suggested_branch: string
+  suggested_out_dir: string
+  candidates: GalleryCandidate[]
+  best_score: number
+  status: ReferencePlanStatus
+  adopted_gallery_path: string | null
+  adopted_ref_id: string | null
+  adopted_project_path: string | null
+  reject_note: string
+}
+
+export interface ReferencePlanDocument {
+  schema_version: string
+  project_slug: string
+  variant_id: string
+  match_threshold: number
+  summary: string
+  source_model: string
+  gallery_dir: string
+  gallery_count: number
+  updated_at: string
+  items: ReferencePlanItem[]
+}
+
+export interface ReferencePlanStats {
+  total: number
+  pending: number
+  adopted: number
+  rejected: number
+  no_match: number
+  missing_count: number
+}
+
+export interface ReferencePlanResponse {
+  plan: ReferencePlanDocument | null
+  stats: ReferencePlanStats
+  storyboard?: StoryboardResponse
+}
+
+export interface MissingRefWishlistTask {
+  id: string
+  label: string
+  out: string
+  branch: string
+  role: RefRole
+  status_breakdown: string[]
+  query_zh: string
+  searches: string[]
+  keep: string[]
+  per_cat: number
+  min_short_edge: number
+  aspect_ratio: string
+  reason: string
+  director_note: string
+  visual_style_hint: string
+  shot_indices: number[]
+  shot_ids: string[]
+  plan_item_ids: string[]
+}
+
+export interface MissingRefWishlistResponse {
+  schema_version: string
+  project_slug: string
+  project_title: string
+  generated_at: string
+  match_threshold: number
+  gallery_dir: string
+  deduped: boolean
+  summary: {
+    total_plan_items: number
+    adopted_count: number
+    no_match_count: number
+    rejected_count: number
+    pending_count: number
+    task_count: number
+  }
+  download_tasks: MissingRefWishlistTask[]
+}
+
+export interface ExportWishlistResponse {
+  wishlist: MissingRefWishlistResponse
+  requests_dir: string
+  json_path: string
+  md_path: string
+}
+
 export interface ShotVideoActionResponse extends StoryboardResponse {
   shot: Shot
 }
@@ -479,4 +647,109 @@ export interface EvalLogEntry {
   critique: string
   tags: string[]
   metrics_snapshot: Record<string, VariantMetrics>
+}
+
+export type AutopilotStageKey =
+  | 'step1_music'
+  | 'step2_storyboard'
+  | 'step2_5_refs'
+  | 'step3_keyframes'
+  | 'step4_videos'
+  | 'step5_export'
+
+export type ExportResolutionPreset = 'source' | '720p' | '1080p'
+
+export interface ExportConfig {
+  resolution: ExportResolutionPreset
+  fps: number
+  apply_transitions: boolean
+  allow_rough_cut: boolean
+  export_srt: boolean
+  audio_bitrate?: string
+  crf?: number
+  filename_stem?: string | null
+}
+
+export interface ExportRecord {
+  export_id: string
+  filename: string
+  rel_path: string
+  abs_path: string
+  srt_rel_path: string | null
+  created_at: string
+  duration_s: number
+  width: number
+  height: number
+  fps: number
+  file_size_bytes: number
+  resolution: string
+  shot_count: number
+  l3_count: number
+  fallback_count: number
+  apply_transitions: boolean
+  variant_id: string
+}
+
+export interface ExportJobState {
+  job_id: string
+  slug: string
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  stage: string
+  progress_pct: number
+  done_steps: number
+  total_steps: number
+  config: ExportConfig
+  created_at: string
+  finished_at: string | null
+  record: ExportRecord | null
+  error: string | null
+}
+
+export interface AutopilotConfig {
+  stop_after_step: 2 | 3 | 4 | 5
+  refine_sections: boolean
+  use_ref_gallery: boolean
+  ref_match_threshold: number
+  auto_export_missing_wishlist: boolean
+  video_quality_preset: VideoQualityPreset
+  export_resolution?: ExportResolutionPreset
+  overwrite_existing: boolean
+  model?: string | null
+}
+
+export interface AutopilotStageItem {
+  key: AutopilotStageKey
+  label: string
+  status: 'pending' | 'running' | 'completed' | 'skipped' | 'failed' | 'cancelled'
+  detail: string
+  done_count: number
+  total_count: number
+}
+
+export interface AutopilotLogEntry {
+  at: string
+  level: 'info' | 'success' | 'warn' | 'error'
+  message: string
+}
+
+export interface AutopilotJobState {
+  job_id: string
+  slug: string
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  current_stage: AutopilotStageKey | null
+  progress_pct: number
+  config: AutopilotConfig
+  stages: AutopilotStageItem[]
+  logs: AutopilotLogEntry[]
+  created_at: string
+  finished_at: string | null
+  error: string | null
+  wishlist_path: string | null
+  export_rel_path?: string | null
+  summary: Record<string, number>
+}
+
+export interface StageLockResponse {
+  project: ProjectConfig
+  storyboard: StoryboardResponse
 }

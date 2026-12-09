@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowRight, CheckCircle2, Save } from 'lucide-react'
+import { ArrowRight, CheckCircle2, Crosshair, Save, Trash2 } from 'lucide-react'
 import type { PipelineStep, ResolvedShot, Shot, TransitionType } from '../types/studio'
 import {
   CAMERA_MOVE_LABELS,
@@ -41,14 +41,32 @@ export function BatchTableView({
     setRows((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
   }
 
-  async function handleSaveAll() {
-    const clean: Shot[] = rows.map(
-      ({ media_level: _m, preview_ref_url: _r, preview_keyframe_urls: _k, preview_video_url: _v, ...rest }, idx) => ({
+  async function handleSaveAll(overrideRows?: ResolvedShot[]) {
+    const src = overrideRows ?? rows
+    const clean: Shot[] = src.map(
+      (
+        {
+          media_level: _m,
+          preview_ref_url: _r,
+          preview_keyframe_urls: _k,
+          history_keyframe_images: _h,
+          preview_video_url: _v,
+          ...rest
+        },
+        idx,
+      ) => ({
         ...rest,
         index: idx + 1,
       }),
     )
     await onSaveShots(clean, false)
+  }
+
+  async function handleDeleteRow(shotId: string) {
+    if (rows.length <= 1) return
+    const nextRows = rows.filter((r) => r.id !== shotId)
+    setRows(nextRows)
+    await handleSaveAll(nextRows)
   }
 
   return (
@@ -62,7 +80,7 @@ export function BatchTableView({
           <button
             type="button"
             disabled={busyAction !== null}
-            onClick={handleSaveAll}
+            onClick={() => handleSaveAll()}
             className="flex items-center gap-1.5 rounded border border-hairline bg-elevated px-3 py-1.5 text-xs font-medium text-ink hover:border-amber-cinema/60 disabled:opacity-45"
           >
             <Save className="h-3.5 w-3.5" />
@@ -116,6 +134,7 @@ export function BatchTableView({
               <th className="px-3 py-2">运镜</th>
               <th className="px-3 py-2">出镜转场</th>
               <th className="px-3 py-2">生成方式</th>
+              <th className="px-3 py-2">操作</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-hairline">
@@ -206,6 +225,34 @@ export function BatchTableView({
                       row.keyframe_strategy.count,
                       row.keyframe_strategy.video_mode,
                     )}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2">
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          onSelectShot(row)
+                          onGoToStep(2)
+                        }}
+                        title="定位到第 2 步精修该镜"
+                        className="rounded border border-hairline bg-canvas p-1 text-muted hover:border-amber-cinema hover:text-amber-cinema"
+                      >
+                        <Crosshair className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null || rows.length <= 1}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleDeleteRow(row.id)
+                        }}
+                        title="删除该分镜"
+                        className="rounded border border-hairline bg-canvas p-1 text-muted hover:border-rose-500/60 hover:text-rose-300 disabled:opacity-35"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               )

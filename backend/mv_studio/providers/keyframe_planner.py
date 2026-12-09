@@ -1414,3 +1414,35 @@ def clear_keyframe_reference(
     shot.keyframes[kf_idx] = kf
     doc.shots[shot_idx] = shot
     return workspace.save_variant(slug, doc, activate=True)
+
+
+def auto_confirm_existing_keyframes(
+    workspace: WorkspaceManager,
+    slug: str,
+) -> tuple[StoryboardDocument | None, int]:
+    """Confirm all keyframes across the active storyboard that already have a valid image file on disk."""
+    doc = workspace.load_active_storyboard(slug)
+    if doc is None:
+        return None, 0
+
+    resolved_dir = workspace.project_dir(slug).resolve()
+    confirmed_count = 0
+    for shot in doc.shots:
+        for kf in shot.keyframes:
+            if kf.image_confirmed:
+                continue
+            rel = (kf.selected_keyframe or "").strip().lstrip("/")
+            if not rel:
+                continue
+            candidate = (resolved_dir / rel).resolve()
+            try:
+                candidate.relative_to(resolved_dir)
+            except ValueError:
+                continue
+            if candidate.is_file():
+                kf.image_confirmed = True
+                confirmed_count += 1
+
+    if confirmed_count > 0:
+        doc = workspace.save_variant(slug, doc, activate=True)
+    return doc, confirmed_count

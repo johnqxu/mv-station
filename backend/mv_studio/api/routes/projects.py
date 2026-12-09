@@ -2,17 +2,22 @@
 
 import json
 from typing import Any
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Path as FastAPIPath, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from mv_studio.api.deps import get_llm_provider, get_workspace
+from mv_studio.api.routes.storyboard import _enrich_storyboard
 from mv_studio.core.audio_analyzer import MOOD_BY_ROLE, analyze_audio
+from mv_studio.core.validator import validate_storyboard
 from mv_studio.core.workspace import WorkspaceManager
 from mv_studio.providers.base import LLMProvider
 from mv_studio.providers.brief_cocreator import cocreate_brief_turn
+from mv_studio.providers.keyframe_planner import auto_confirm_existing_keyframes
 from mv_studio.providers.section_refiner import refine_sections_with_llm
+from mv_studio.providers.video_generator import resolve_shot_video_inputs
 from mv_studio.schemas import BriefCoCreateSession, BriefConfig, MusicSection
+from mv_studio.schemas.storyboard import resolve_shot_media_level
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -38,6 +43,12 @@ class BriefCoCreatePayload(BaseModel):
     message: str
     current_brief: BriefConfig | None = None
     model: str | None = None
+
+
+class StageLockPayload(BaseModel):
+    locked: bool = True
+    auto_confirm_keyframes: bool = False
+    unlock_downstream: bool = True
 
 
 @router.get("")
@@ -109,6 +120,7 @@ async def get_project(slug: str, workspace: WorkspaceManager = Depends(get_works
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    cfg = workspace.sync_project_stage_locks(slug, cfg)
     return {
         "project": cfg,
         "brief": workspace.load_brief(slug),
@@ -116,6 +128,87 @@ async def get_project(slug: str, workspace: WorkspaceManager = Depends(get_works
         "section_history": workspace.load_section_history(slug),
         "variants": workspace.list_variants(slug),
         "lyrics_text": workspace.load_lyrics_text(slug) or "",
+    }
+
+
+@router.post("/{slug}/stages/{step}/lock")
+async def set_project_stage_lock(
+    slug: str,
+    step: int = FastAPIPath(..., ge=1, le=4),
+    payload: StageLockPayload | None = None,
+    workspace: WorkspaceManager = Depends(get_workspace),
+) -> dict[str, Any]:
+    req = payload or StageLockPayload()
+    try:
+        cfg = workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    cfg = workspace.sync_project_stage_locks(slug, cfg)
+    pdir = workspace.project_dir(slug)
+
+    if req.locked:
+        if step == 1:
+            music = workspace.load_music_structure(slug)
+            if music is None or not music.sections:
+                raise HTTPException(status_code=400, detail="请先完成音频解析并生成至少 1 个乐段，再锁定第 1 步。")
+        elif step == 2:
+            if not cfg.stage_locks.step1.locked:
+                raise HTTPException(status_code=400, detail="请先在第 1 步确认锁定导歌解析与简报。")
+            doc = workspace.load_active_storyboard(slug)
+            if doc is None or not doc.shots:
+                raise HTTPException(status_code=400, detail="当前尚未生成文字分镜脚本，无法锁定第 2 步。")
+            music = workspace.load_music_structure(slug)
+            mode = workspace.get_mode(cfg.mode)
+            lexicon = workspace.get_lexicon()
+            report = validate_storyboard(doc, music=music, mode=mode, lexicon=lexicon)
+            errors = [iss for iss in report.issues if iss.severity == "error"]
+            if errors:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"分镜校验存在 {len(errors)} 处阻断错误（{errors[0].message}），请修复后再锁定第 2 步。",
+                )
+        elif step == 3:
+            if not cfg.stage_locks.step2.locked:
+                raise HTTPException(status_code=400, detail="请先在第 2 步确认锁定文字分镜。")
+            doc = workspace.load_active_storyboard(slug)
+            if doc is None or not doc.shots:
+                raise HTTPException(status_code=400, detail="当前尚未生成文字分镜脚本，无法锁定第 3 步。")
+            if req.auto_confirm_keyframes:
+                doc, _confirmed = auto_confirm_existing_keyframes(workspace, slug)
+            unready_shots: list[str] = []
+            for shot in doc.shots:
+                try:
+                    resolve_shot_video_inputs(pdir, shot, require_confirmed=True)
+                except ValueError:
+                    unready_shots.append(f"#{shot.index:02d}")
+            if unready_shots:
+                preview = "、".join(unready_shots[:6])
+                suffix = f" 等共 {len(unready_shots)} 个镜头" if len(unready_shots) > 6 else f" 共 {len(unready_shots)} 个镜头"
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"仍有{suffix}的关键帧尚未出图或未确认锁定：{preview}。",
+                )
+        elif step == 4:
+            if not cfg.stage_locks.step3.locked:
+                raise HTTPException(status_code=400, detail="请先在第 3 步确认锁定关键帧。")
+            doc = workspace.load_active_storyboard(slug)
+            if doc is None or not doc.shots:
+                raise HTTPException(status_code=400, detail="当前项目尚无生效分镜脚本。")
+            l3_count = sum(1 for s in doc.shots if resolve_shot_media_level(s, pdir, slug).media_level == "L3")
+            if l3_count == 0:
+                raise HTTPException(status_code=400, detail="请至少生成 1 个分镜视频（L3）后再锁定第 4 步。")
+
+    updated_cfg, updated_doc = workspace.set_stage_lock(
+        slug=slug,
+        step=step,
+        locked=req.locked,
+        locked_by="director",
+        unlock_downstream=req.unlock_downstream,
+    )
+    return {
+        "project": updated_cfg,
+        "storyboard": _enrich_storyboard(workspace, slug, updated_doc),
     }
 
 

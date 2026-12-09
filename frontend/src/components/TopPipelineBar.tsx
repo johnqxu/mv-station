@@ -1,20 +1,25 @@
 import { useState } from 'react'
 import {
   Activity,
+  Bot,
+  CheckCircle2,
   FolderPlus,
   GitCompare,
   Layers,
   Loader2,
+  Lock,
   LogOut,
   Radio,
   SlidersHorizontal,
   Table2,
 } from 'lucide-react'
 import type {
+  AutopilotJobState,
   ModelServiceStatus,
   PipelineStep,
   ProjectSummary,
   ResolvedShot,
+  StageLocks,
 } from '../types/studio'
 
 interface TopPipelineBarProps {
@@ -23,6 +28,8 @@ interface TopPipelineBarProps {
   activeStep: PipelineStep
   activeVariant: string | null
   storyboardApproved?: boolean
+  stageLocks?: StageLocks
+  autopilotJob?: AutopilotJobState | null
   variants: string[]
   shots: ResolvedShot[]
   modelsStatus: ModelServiceStatus[]
@@ -39,6 +46,7 @@ interface TopPipelineBarProps {
   onActivateVariant: (variantId: string) => void
   onOpenDiff: () => void
   onToggleBatchView: () => void
+  onOpenAutopilot: () => void
   onLogout: () => void
 }
 
@@ -56,6 +64,8 @@ export function TopPipelineBar({
   activeStep,
   activeVariant,
   storyboardApproved = false,
+  stageLocks,
+  autopilotJob = null,
   variants,
   shots,
   modelsStatus,
@@ -72,6 +82,7 @@ export function TopPipelineBar({
   onActivateVariant,
   onOpenDiff,
   onToggleBatchView,
+  onOpenAutopilot,
   onLogout,
 }: TopPipelineBarProps) {
   const [showModels, setShowModels] = useState(false)
@@ -82,10 +93,29 @@ export function TopPipelineBar({
   const l3Count = shots.filter((s) => s.media_level === 'L3').length
   const onlineCount = modelsStatus.filter((m) => m.online).length
   const justSynced = lastExternalSyncAt !== null && Date.now() - lastExternalSyncAt < 3500
+  const autopilotRunning = autopilotJob?.status === 'running'
+
+  function isStepLocked(step: PipelineStep): boolean {
+    if (!stageLocks) return step === 2 ? storyboardApproved : false
+    if (step === 1) return Boolean(stageLocks.step1.locked)
+    if (step === 2) return Boolean(stageLocks.step2.locked) || storyboardApproved
+    if (step === 3) return Boolean(stageLocks.step3.locked)
+    if (step === 4) return Boolean(stageLocks.step4.locked)
+    return false
+  }
+
+  function isGateBlocked(step: PipelineStep): boolean {
+    if (!stageLocks || step === 1) return false
+    if (step === 2) return !stageLocks.step1.locked
+    if (step === 3) return !stageLocks.step2.locked && !storyboardApproved
+    if (step === 4) return !stageLocks.step3.locked
+    if (step === 5) return !stageLocks.step4.locked
+    return false
+  }
 
   function stepBadge(step: PipelineStep): string | null {
     if (!shots.length) return null
-    if (step === 2) return storyboardApproved ? `已定稿 · ${shots.length} 镜` : `${shots.length} 镜`
+    if (step === 2) return isStepLocked(2) ? `已锁定 · ${shots.length} 镜` : `${shots.length} 镜`
     if (step === 3) {
       if (l2Plus > 0) return `L2 ${l2Plus}/${shots.length}`
       if (promptedShots > 0) return `词 ${promptedShots}/${shots.length}`
@@ -148,17 +178,32 @@ export function TopPipelineBar({
         {STEPS.map((step) => {
           const active = activeStep === step.id
           const badge = stepBadge(step.id)
+          const locked = isStepLocked(step.id)
+          const gateBlocked = isGateBlocked(step.id)
           return (
             <button
               key={step.id}
               type="button"
               onClick={() => onSelectStep(step.id)}
+              title={
+                gateBlocked
+                  ? `前置步骤第 ${step.id - 1} 步尚未确认锁定`
+                  : locked
+                    ? `第 ${step.id} 步已确认锁定`
+                    : step.label
+              }
               className={`flex h-8 items-center gap-1.5 rounded px-2.5 text-xs font-medium transition ${
                 active
                   ? 'bg-amber-cinema text-canvas shadow-sm'
-                  : 'text-muted hover:bg-elevated hover:text-ink'
+                  : locked
+                    ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20'
+                    : gateBlocked
+                      ? 'text-muted/60 hover:bg-elevated hover:text-muted'
+                      : 'text-muted hover:bg-elevated hover:text-ink'
               }`}
             >
+              {locked && !active && <CheckCircle2 className="h-3 w-3 text-emerald-400" />}
+              {gateBlocked && !active && <Lock className="h-2.5 w-2.5 opacity-60" />}
               <span>{step.label}</span>
               {step.id === 4 && activeVideoJobCount > 0 && (
                 <Loader2 className={`h-3 w-3 animate-spin ${active ? 'text-canvas' : 'text-amber-cinema'}`} />
@@ -170,7 +215,7 @@ export function TopPipelineBar({
                       ? 'bg-canvas/20 text-canvas'
                       : step.id === 4 && activeVideoJobCount > 0
                         ? 'bg-amber-cinema/20 text-amber-cinema'
-                        : step.id === 2 && storyboardApproved
+                        : locked
                           ? 'bg-emerald-500/20 text-emerald-300'
                           : 'bg-canvas text-muted'
                   }`}
@@ -183,10 +228,30 @@ export function TopPipelineBar({
         })}
       </nav>
 
-      {/* Right: Variant switcher, Diff, Batch View, File Sync & Models */}
+      {/* Right: Autopilot, Variant switcher, Diff, Batch View, File Sync & Models */}
       <div className="flex items-center gap-2">
         {activeSlug && (
           <>
+            <button
+              type="button"
+              onClick={onOpenAutopilot}
+              title="一键委托 AI 全自动完成剩余步骤"
+              className={`flex h-8 items-center gap-1.5 rounded border px-2.5 text-xs font-medium transition ${
+                autopilotRunning
+                  ? 'border-amber-cinema bg-amber-cinema/20 text-amber-cinema'
+                  : 'border-amber-cinema/45 bg-amber-cinema/10 text-amber-cinema hover:bg-amber-cinema/20'
+              }`}
+            >
+              {autopilotRunning ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Bot className="h-3.5 w-3.5" />
+              )}
+              <span className="mono-num">
+                {autopilotRunning ? `AI 执行中 ${autopilotJob?.progress_pct ?? 0}%` : 'AI 全自动委托'}
+              </span>
+            </button>
+
             <button
               type="button"
               onClick={onToggleBatchView}

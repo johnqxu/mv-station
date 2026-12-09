@@ -1,10 +1,18 @@
 import type {
+  AutopilotConfig,
+  AutopilotJobState,
   BatchGenerateVideosResponse,
   BriefCoCreateResponse,
   BriefCoCreateSession,
   BriefConfig,
   DiffReport,
   EvalLogEntry,
+  ExportConfig,
+  ExportJobState,
+  ExportRecord,
+  ExportWishlistResponse,
+  GalleryCandidate,
+  GalleryStatusResponse,
   GenerateAllShotPromptsResponse,
   GenerateKeyframeImageResponse,
   GenerateKeyframePromptResponse,
@@ -12,6 +20,7 @@ import type {
   GenerateShotVideoResponse,
   KeyframeItem,
   KeyframeStrategy,
+  MissingRefWishlistResponse,
   ModeConfig,
   ModelServiceStatus,
   MusicSection,
@@ -23,12 +32,17 @@ import type {
   RecommendKeyframesResponse,
   RefRole,
   ReferenceActionResponse,
+  ReferencePlanResponse,
+  ReferencePlanStatus,
   RefineSectionsResponse,
   SearchReferencesResponse,
   SectionHistory,
   SelectKeyframeImageResponse,
   Shot,
   ShotVideoActionResponse,
+  StageLockResponse,
+  StoryboardCoCreateResponse,
+  StoryboardCoCreateSession,
   StoryboardResponse,
   TransitionType,
   ValidationReport,
@@ -201,12 +215,45 @@ export const studioApi = {
 
   generateStoryboard: (
     slug: string,
-    payload: { variant_id?: string | null; model?: string | null; activate?: boolean; snap_beats?: boolean } = {},
+    payload: {
+      variant_id?: string | null
+      model?: string | null
+      activate?: boolean
+      snap_beats?: boolean
+      director_feedback?: string
+      target_section_ids?: string[]
+      reference_current_storyboard?: boolean
+    } = {},
   ) =>
     request<StoryboardResponse>(`/api/projects/${slug}/storyboard/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+    }),
+
+  getStoryboardCoCreate: (slug: string) =>
+    request<StoryboardCoCreateSession>(`/api/projects/${slug}/storyboard/cocreate`),
+
+  cocreateStoryboard: (
+    slug: string,
+    payload: {
+      message: string
+      current_director_feedback?: string
+      current_scope?: 'all' | 'sections'
+      current_target_section_ids?: string[]
+      current_pacing_note?: string
+      model?: string
+    },
+  ) =>
+    request<StoryboardCoCreateResponse>(`/api/projects/${slug}/storyboard/cocreate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  clearStoryboardCoCreate: (slug: string) =>
+    request<StoryboardCoCreateSession>(`/api/projects/${slug}/storyboard/cocreate`, {
+      method: 'DELETE',
     }),
 
   validateStoryboard: (slug: string) =>
@@ -556,4 +603,250 @@ export const studioApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+
+  getGalleryStatus: () => request<GalleryStatusResponse>('/api/gallery/status'),
+
+  searchGallery: (payload: {
+    query: string
+    branch?: string
+    topic?: string
+    limit?: number
+    no_noise?: boolean
+  }) =>
+    request<{ query: string; results: GalleryCandidate[] }>('/api/gallery/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  getReferencePlan: (slug: string) =>
+    request<ReferencePlanResponse>(`/api/projects/${slug}/references/plan`),
+
+  recommendReferences: (
+    slug: string,
+    payload: {
+      shot_ids?: string[]
+      match_threshold?: number
+      overwrite?: boolean
+      model?: string
+    } = {},
+  ) =>
+    request<ReferencePlanResponse>(`/api/projects/${slug}/references/recommend`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  rematchReferences: (
+    slug: string,
+    payload: {
+      item_id?: string
+      query_zh?: string
+      branch?: string
+      match_threshold?: number
+      only_unresolved?: boolean
+    } = {},
+  ) =>
+    request<ReferencePlanResponse>(`/api/projects/${slug}/references/rematch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  adoptGalleryReference: (
+    slug: string,
+    itemId: string,
+    payload: {
+      gallery_path: string
+      keyframe_id?: string
+      auto_upscale?: boolean
+      apply_to_same_label?: boolean
+    },
+  ) =>
+    request<ReferencePlanResponse>(
+      `/api/projects/${slug}/references/items/${encodeURIComponent(itemId)}/adopt`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  updateReferencePlanItem: (
+    slug: string,
+    itemId: string,
+    payload: {
+      status?: ReferencePlanStatus
+      reject_note?: string
+      label?: string
+      query_zh?: string
+      search_keywords?: string[]
+      keep_keywords?: string[]
+      suggested_branch?: string
+      suggested_out_dir?: string
+      unadopt?: boolean
+    },
+  ) =>
+    request<ReferencePlanResponse>(
+      `/api/projects/${slug}/references/items/${encodeURIComponent(itemId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  addReferencePlanItem: (
+    slug: string,
+    payload: {
+      shot_id: string
+      label: string
+      role?: RefRole
+      query_zh?: string
+      search_keywords?: string[]
+      keep_keywords?: string[]
+      suggested_branch?: string
+      suggested_out_dir?: string
+      reason?: string
+    },
+  ) =>
+    request<ReferencePlanResponse>(`/api/projects/${slug}/references/items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteReferencePlanItem: (slug: string, itemId: string) =>
+    request<ReferencePlanResponse>(
+      `/api/projects/${slug}/references/items/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' },
+    ),
+
+  getMissingReferenceWishlist: (
+    slug: string,
+    opts: { dedupe?: boolean; includePending?: boolean } = {},
+  ) =>
+    request<MissingRefWishlistResponse>(
+      `/api/projects/${slug}/references/wishlist?format=json&dedupe=${opts.dedupe ?? true}&include_pending=${opts.includePending ?? false}`,
+    ),
+
+  getMissingReferenceWishlistMarkdown: async (
+    slug: string,
+    opts: { dedupe?: boolean; includePending?: boolean } = {},
+  ) => {
+    const resp = await fetch(
+      `/api/projects/${slug}/references/wishlist?format=markdown&dedupe=${opts.dedupe ?? true}&include_pending=${opts.includePending ?? false}`,
+      { credentials: 'include' },
+    )
+    if (!resp.ok) {
+      throw new Error(`导出 Markdown 清单失败 (${resp.status})`)
+    }
+    return resp.text()
+  },
+
+  exportWishlistToGallery: (
+    slug: string,
+    payload: { dedupe?: boolean; include_pending?: boolean; filename_stem?: string } = {},
+  ) =>
+    request<ExportWishlistResponse>(`/api/projects/${slug}/references/wishlist/export-to-gallery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  selectGalleryReferenceForKeyframe: (
+    slug: string,
+    shotId: string,
+    kfId: string,
+    payload: {
+      gallery_path: string
+      label?: string
+      role?: RefRole
+      auto_upscale?: boolean
+      replace?: boolean
+    },
+  ) =>
+    request<ReferenceActionResponse>(
+      `/api/projects/${slug}/shots/${encodeURIComponent(shotId)}/keyframes/${encodeURIComponent(kfId)}/reference/gallery`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  setStageLock: (
+    slug: string,
+    step: 1 | 2 | 3 | 4,
+    payload: {
+      locked: boolean
+      auto_confirm_keyframes?: boolean
+      unlock_downstream?: boolean
+    },
+  ) =>
+    request<StageLockResponse>(`/api/projects/${slug}/stages/${step}/lock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  confirmAllKeyframes: (slug: string) =>
+    request<StoryboardResponse & { confirmed_count: number }>(
+      `/api/projects/${slug}/keyframes/confirm-all`,
+      { method: 'POST' },
+    ),
+
+  startAutopilot: (slug: string, config: Partial<AutopilotConfig> = {}) =>
+    request<{ job: AutopilotJobState; already_running: boolean }>(
+      `/api/projects/${slug}/autopilot/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(config),
+      },
+    ),
+
+  getAutopilotStatus: (slug: string) =>
+    request<{ job: AutopilotJobState | null }>(`/api/projects/${slug}/autopilot/status`),
+
+  cancelAutopilot: (slug: string) =>
+    request<{ job: AutopilotJobState | null }>(`/api/projects/${slug}/autopilot/cancel`, {
+      method: 'POST',
+    }),
+
+  listExports: (slug: string) =>
+    request<{ exports: ExportRecord[]; job: ExportJobState | null }>(
+      `/api/projects/${slug}/exports`,
+    ),
+
+  startExport: (slug: string, config: Partial<ExportConfig> = {}) =>
+    request<{ job: ExportJobState; already_running: boolean }>(
+      `/api/projects/${slug}/exports/render`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(config),
+      },
+    ),
+
+  getExportStatus: (slug: string) =>
+    request<{ job: ExportJobState | null; exports: ExportRecord[] }>(
+      `/api/projects/${slug}/exports/status`,
+    ),
+
+  cancelExport: (slug: string) =>
+    request<{ job: ExportJobState | null }>(`/api/projects/${slug}/exports/cancel`, {
+      method: 'POST',
+    }),
+
+  deleteExport: (slug: string, filename: string) =>
+    request<{ exports: ExportRecord[] }>(
+      `/api/projects/${slug}/exports/${encodeURIComponent(filename)}`,
+      {
+        method: 'DELETE',
+      },
+    ),
+
+  getExportDownloadUrl: (slug: string, filename: string) =>
+    `/api/projects/${slug}/exports/${encodeURIComponent(filename)}/download`,
 }

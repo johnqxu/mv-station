@@ -6,11 +6,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from mv_studio.api.routes import auth, keyframes, projects, storyboard, system, videos
+from mv_studio.api.routes import auth, autopilot, exports, gallery, keyframes, projects, storyboard, system, videos
 from mv_studio.config import Settings, get_settings
 from mv_studio.core.auth import LoginRateLimiter, extract_authenticated_user
 from mv_studio.core.watcher import ProjectWatcherHub
 from mv_studio.core.workspace import WorkspaceManager
+from mv_studio.providers.autopilot import AutopilotJobManager
+from mv_studio.providers.ref_gallery import LocalGalleryProvider
+from mv_studio.providers.video_exporter import ExportJobManager
 from mv_studio.providers.video_generator import VideoJobManager
 from mv_studio.providers.video_h3 import H3VideoProvider
 
@@ -28,6 +31,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     workspace.ensure_initialized()
     watcher_hub = ProjectWatcherHub(workspace.projects_dir)
     video_jobs = VideoJobManager(workspace, H3VideoProvider(base_url=cfg.h3_video_url))
+    autopilot_jobs = AutopilotJobManager(workspace)
+    export_jobs = ExportJobManager(workspace)
+    gallery_provider = LocalGalleryProvider(cfg.resolved_ref_gallery_dir)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -35,7 +41,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            await export_jobs.shutdown()
+            await autopilot_jobs.shutdown()
             await video_jobs.shutdown()
+            await gallery_provider.close()
             await watcher_hub.stop()
 
     app = FastAPI(
@@ -47,6 +56,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.workspace = workspace
     app.state.watcher_hub = watcher_hub
     app.state.video_jobs = video_jobs
+    app.state.autopilot_jobs = autopilot_jobs
+    app.state.export_jobs = export_jobs
+    app.state.gallery_provider = gallery_provider
     app.state.login_limiter = LoginRateLimiter()
 
     @app.middleware("http")
@@ -80,6 +92,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(storyboard.router)
     app.include_router(keyframes.router)
     app.include_router(videos.router)
+    app.include_router(exports.router)
+    app.include_router(gallery.router)
+    app.include_router(autopilot.router)
 
     @app.websocket("/ws/projects/{slug}")
     async def project_ws(websocket: WebSocket, slug: str):

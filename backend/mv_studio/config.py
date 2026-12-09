@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     h3_image_url: str = "http://127.0.0.1:8004"
     h3_image_cli: str = ""
     h3_video_url: str = "http://127.0.0.1:11234"
+    ref_gallery_dir: str = ""
 
     host: str = "127.0.0.1"
     port: int = 8765
@@ -65,6 +66,16 @@ class Settings(BaseSettings):
             return cand if cand.is_file() else None
         default_cli = Path.home() / "Works" / "maintain" / "h3-image" / "generate.sh"
         return default_cli if default_cli.is_file() else None
+
+    @property
+    def resolved_ref_gallery_dir(self) -> Path | None:
+        if self.ref_gallery_dir.strip():
+            cand = Path(self.ref_gallery_dir).expanduser().resolve()
+            return cand if cand.is_dir() else None
+        default_dir = Path.home() / "Works" / "图库素材"
+        if (default_dir / ".index" / "chroma").is_dir():
+            return default_dir
+        return None
 
 
 def get_settings() -> Settings:

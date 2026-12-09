@@ -150,13 +150,17 @@ class H3ImageProvider:
                 proc.kill()
                 await proc.wait()
                 raise RuntimeError("MiniMax H3 CLI 参考图生图超时。") from exc
+            except asyncio.CancelledError:
+                proc.kill()
+                await proc.wait()
+                raise
 
             if proc.returncode != 0 or not tmp_png.is_file() or tmp_png.stat().st_size == 0:
                 detail = stderr.decode("utf-8", errors="ignore").strip()[-400:]
                 raise RuntimeError(f"MiniMax H3 参考图生图失败：{detail or f'exit {proc.returncode}'}")
 
             os.replace(tmp_png, out_path)
-        except Exception:
+        except BaseException:
             if tmp_png.exists():
                 tmp_png.unlink()
             raise
