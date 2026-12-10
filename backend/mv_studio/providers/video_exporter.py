@@ -824,6 +824,11 @@ class ExportJobManager:
     def get_job(self, slug: str) -> ExportJobState | None:
         return self._jobs_by_slug.get(slug)
 
+    def discard_project(self, slug: str) -> None:
+        """Drop finished job state after the project's media has been replaced."""
+        self._jobs_by_slug.pop(slug, None)
+        self._tasks.pop(slug, None)
+
     async def start_export(
         self,
         slug: str,

@@ -280,11 +280,57 @@ def _snap_boundaries_to_lyrics(
     return snapped
 
 
+def _estimate_lrc_instrumental_gap_start(
+    timed_lyrics: list[LyricLine],
+    lyric_index: int,
+    downbeats: list[float] | None = None,
+    min_gap_s: float = 2.8,
+) -> tuple[float, float] | None:
+    """Estimate the sung-tail end inside a long LRC line span.
+
+    LRC ``end_s`` is normally the next line's start, not the actual vocal end.
+    Returns ``(gap_start, typical_line_s)`` when the remaining span is long
+    enough to be an instrumental gap; nearby downbeats refine the estimate.
+    """
+    if lyric_index < 0 or lyric_index >= len(timed_lyrics) - 1:
+        return None
+    ln = timed_lyrics[lyric_index]
+    non_last_spans = [
+        item.end_s - item.start_s
+        for item in timed_lyrics[:-1]
+        if 0.5 < (item.end_s - item.start_s) <= 6.5
+    ]
+    # A plain median is easily biased downward by title/credit metadata and
+    # short refrain lines. A mildly upper quantile better represents a full
+    # sung phrase while remaining robust to unusually long instrumental spans.
+    typical_line_s = float(np.percentile(non_last_spans, 65)) if non_last_spans else 4.5
+    typical_line_s = min(5.2, max(3.2, typical_line_s))
+    span = ln.end_s - ln.start_s
+    if span < typical_line_s + min_gap_s:
+        return None
+
+    estimated_end = round(ln.start_s + typical_line_s, 3)
+    gap_start = estimated_end
+    candidates = [
+        db
+        for db in (downbeats or [])
+        if abs(db - estimated_end) <= 0.8
+        and (ln.start_s + 2.5) <= db <= (ln.end_s - min_gap_s)
+    ]
+    if candidates:
+        gap_start = round(min(candidates, key=lambda db: abs(db - estimated_end)), 3)
+    if ln.end_s - gap_start < min_gap_s:
+        return None
+    return gap_start, typical_line_s
+
+
 def _insert_instrumental_interlude_splits(
     split_points: list[float],
     timed_lyrics: list[LyricLine],
     duration_s: float,
     min_gap_s: float = 3.0,
+    downbeats: list[float] | None = None,
+    is_lrc: bool = False,
 ) -> list[float]:
     """Split out >=3s instrumental turnarounds sitting between two lyric sections."""
     if not timed_lyrics or len(split_points) <= 2:
@@ -299,6 +345,23 @@ def _insert_instrumental_interlude_splits(
         if prev_lns and next_lns:
             prev_ln = prev_lns[-1]
             next_ln = next_lns[0]
+            if is_lrc:
+                estimated = _estimate_lrc_instrumental_gap_start(
+                    timed_lyrics,
+                    len(prev_lns) - 1,
+                    downbeats=downbeats,
+                    min_gap_s=min_gap_s,
+                )
+                if estimated is not None:
+                    gap_start = estimated[0]
+                    # Preserve a short sung/tail fragment before the instrumental gap;
+                    # the role labeller can merge it back into the preceding vocal section.
+                    if (
+                        gap_start - result[-1] >= 0.75
+                        and next_ln.start_s - gap_start >= min_gap_s
+                        and duration_s - gap_start >= 3.0
+                    ):
+                        result.append(round(gap_start, 3))
             if (b - prev_ln.start_s) >= 3.0 and (next_ln.start_s - b) >= min_gap_s:
                 cand = round(next_ln.start_s, 3)
                 if cand - result[-1] >= min_gap_s and duration_s - cand >= 3.0:
@@ -520,7 +583,13 @@ def _segment_sections(
 
     if timed_lyrics:
         split_points = _snap_boundaries_to_lyrics(split_points, timed_lyrics, duration_s)
-        split_points = _insert_instrumental_interlude_splits(split_points, timed_lyrics, duration_s)
+        split_points = _insert_instrumental_interlude_splits(
+            split_points,
+            timed_lyrics,
+            duration_s,
+            downbeats=downbeats,
+            is_lrc=is_lrc,
+        )
 
     effective_end = _find_effective_audio_end(rms_times, norm_rms, duration_s)
     raw_sections: list[tuple[float, float, float, float]] = []

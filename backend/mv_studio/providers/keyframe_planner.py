@@ -27,6 +27,7 @@ from mv_studio.schemas import (
     KeyframeReferenceItem,
     MusicSection,
     MusicStructure,
+    ProjectAssetItem,
     ProjectConfig,
     PromptCoCreateLLMOutput,
     PromptCoCreateMessage,
@@ -41,6 +42,52 @@ from mv_studio.schemas.storyboard import _discover_keyframe_history
 
 logger = logging.getLogger(__name__)
 MAX_KEYFRAME_REFERENCES = 8
+_PICTURE_TAG_RE = re.compile(r"<Picture\s+(\d+)\s*>", re.IGNORECASE)
+
+# Face-detail rendering is deliberately limited to shots where facial pixels matter.
+# Wide shots keep their original composition, and hand/foot close-ups must not opt in
+# merely because their shot size is "close_up".
+_FACE_DETAIL_SHOT_SIZES = {"medium", "medium_close", "close_up", "extreme_close"}
+_FACE_DETAIL_TEXT_RE = re.compile(
+    r"面部|脸庞|脸部|五官|双眼|眼睛|眼神|目光|嘴唇|下颌|耳钉|耳环|回头|"
+    r"面向镜头|面对镜头|正视|表情|泪眼|眼泪|喊话|face|portrait|eyes?",
+    re.IGNORECASE,
+)
+_BODY_ONLY_SHOT_RE = re.compile(
+    r"手部特写|脚部特写|鞋跟特写|膝以下|膝盖以下|背影|背对镜头|面朝江面|"
+    r"(?:仅|只|画面仅截取|画面只拍)[^。；\n]{0,24}(?:手|(?<!三)脚|鞋|膝|腿)",
+    re.IGNORECASE,
+)
+_FACE_REFERENCE_RE = re.compile(
+    r"面部|脸|人脸|五官|头像|人像|肖像|face|portrait|headshot",
+    re.IGNORECASE,
+)
+_WARDROBE_REFERENCE_RE = re.compile(
+    r"全身|服装|衣服|装束|穿搭|风衣|外套|裙|鞋|wardrobe|outfit|costume|full.?body",
+    re.IGNORECASE,
+)
+_FACE_ANGLE_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("正面", "面向镜头", "面对镜头", "正视"), ("正面", "前视", "front")),
+    (("侧身", "侧脸", "侧面", "回头"), ("侧面", "侧脸", "侧身", "profile", "side")),
+    (("半侧", "斜侧", "45度", "45°"), ("半侧", "斜侧", "45度", "45°", "three quarter")),
+)
+_FACE_PROMPT_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"(?:黑色微湿长发|黑色长发|微湿长发|长发|侧风吹乱发丝|发丝)[^。；\n]{0,36}?遮住(?:半张脸|半脸)"),
+        "几缕微湿发丝停在脸侧，双眼与主要五官完整露出",
+    ),
+    (
+        re.compile(r"面部无硬阴影(?:边界)?[，,]?\s*仅灰阶渐变(?:无明暗边界)?"),
+        "面部柔和补光并保留自然明暗层次",
+    ),
+    (re.compile(r"面部仅灰阶渐变(?:无明暗边界)?"), "面部柔和补光并保留自然明暗层次"),
+    (re.compile(r"面部(?:无硬阴影边界|无硬阴影|零硬阴影)"), "面部柔和补光并保留自然明暗层次"),
+)
+_FACE_DETAIL_PROMPT_SUFFIX = (
+    "人物面部为主要对焦点，眼睛、眼神、鼻翼与嘴唇轮廓清晰，睫毛和发丝细节可辨；"
+    "柔和补光保留自然面部明暗层次，雾效、胶片颗粒与 halation 仅作用于环境，不降低面部清晰度，避免过度磨皮；"
+    "若面部参考图包含多个角度，只采用与当前镜头人物朝向一致的角度。"
+)
 
 _REF_ROLE_LABELS_ZH: dict[str, str] = {
     "subject": "主体/物体",
@@ -293,30 +340,57 @@ def _collect_effective_ref_entries(
     project_dir: Path,
     shot: Shot,
     kf: KeyframeItem,
+    project_assets: list[ProjectAssetItem] | None = None,
 ) -> tuple[list[tuple[KeyframeReferenceItem, Path]], bool]:
-    """Return own references for `kf`, or deduplicated sibling references from the same shot."""
+    """Return keyframe references first, then enabled reusable project assets."""
     own = _collect_valid_ref_entries(project_dir, kf)
-    if own:
-        return own, False
-
-    seen_paths: set[str] = set()
-    inherited: list[tuple[KeyframeReferenceItem, Path]] = []
-    ordered_siblings = sorted(
-        enumerate(shot.keyframes),
-        key=lambda item: (_KEYFRAME_ROLE_ORDER.get(item[1].role, 1), item[0]),
-    )
-    for _idx, sibling in ordered_siblings:
-        if sibling.id == kf.id:
-            continue
-        for item, abs_path in _collect_valid_ref_entries(project_dir, sibling):
-            key = str(abs_path)
-            if key in seen_paths:
+    inherited_refs = not own
+    local_entries = own
+    if inherited_refs:
+        local_entries = []
+        ordered_siblings = sorted(
+            enumerate(shot.keyframes),
+            key=lambda item: (_KEYFRAME_ROLE_ORDER.get(item[1].role, 1), item[0]),
+        )
+        seen_local_paths: set[str] = set()
+        for _idx, sibling in ordered_siblings:
+            if sibling.id == kf.id:
                 continue
-            seen_paths.add(key)
-            inherited.append((item, abs_path))
-            if len(inherited) >= MAX_KEYFRAME_REFERENCES:
-                return inherited, True
-    return inherited, bool(inherited)
+            for item, abs_path in _collect_valid_ref_entries(project_dir, sibling):
+                key = str(abs_path)
+                if key in seen_local_paths:
+                    continue
+                seen_local_paths.add(key)
+                local_entries.append((item, abs_path))
+                if len(local_entries) >= MAX_KEYFRAME_REFERENCES:
+                    break
+            if len(local_entries) >= MAX_KEYFRAME_REFERENCES:
+                break
+
+    inherited_refs = inherited_refs and bool(local_entries)
+    entries = list(local_entries)
+    seen_paths = {str(abs_path) for _item, abs_path in entries}
+    asset_root = (project_dir / "assets").resolve()
+    for asset in project_assets or []:
+        if len(entries) >= MAX_KEYFRAME_REFERENCES:
+            break
+        if not asset.enabled:
+            continue
+        rel = (asset.path or "").strip().lstrip("/")
+        if not rel:
+            continue
+        abs_path = (project_dir / rel).resolve()
+        try:
+            abs_path.relative_to(asset_root)
+        except ValueError:
+            continue
+        key = str(abs_path)
+        if key in seen_paths or not abs_path.is_file():
+            continue
+        item = asset.model_copy(deep=True, update={"source": "project_asset"})
+        entries.append((item, abs_path))
+        seen_paths.add(key)
+    return entries, inherited_refs
 
 
 def _build_reference_context(
@@ -335,6 +409,9 @@ def _build_reference_context(
                 "role": item.role,
                 "role_label": _REF_ROLE_LABELS_ZH.get(item.role, "主体/物体"),
                 "source": item.source,
+                "scope": "project" if item.source == "project_asset" else "keyframe",
+                "description": item.description,
+                "aliases": item.aliases,
                 "resolution": f"{item.width}x{item.height}" if item.width and item.height else "",
             }
         )
@@ -349,8 +426,137 @@ def _format_ref_picture_hint(ref_meta: list[dict[str, Any]]) -> str:
     lines = ["### 已挂载的画面参考图（按顺序传入本轮图像输入，生图提示词中请显式写明 <Picture N>）："]
     for m in ref_meta:
         lbl = f" · 标注对象：{m['label']}" if m.get("label") else ""
-        lines.append(f"- {m['tag']}：用途={m['role_label']}{lbl}")
+        scope = "项目共享资产" if m.get("scope") == "project" else "当前帧/同镜参考图"
+        description = f" · 描述：{m['description'][:240]}" if m.get("description") else ""
+        aliases = f" · 匹配别名：{'、'.join(m['aliases'])}" if m.get("aliases") else ""
+        lines.append(f"- {m['tag']}：范围={scope} · 用途={m['role_label']}{lbl}{description}{aliases}")
+    lines.append("项目共享资产只有在当前帧画面确实相关时才引用；不得为了用完图片而加入无关人物、物品或场景。")
     return "\n".join(lines)
+
+
+def _is_face_detail_shot(shot: Shot, kf: KeyframeItem, prompt: str, use_character_anchor: bool) -> bool:
+    """Return True only for character shots where a visible face is an intended detail."""
+    if not use_character_anchor or shot.shot_size not in _FACE_DETAIL_SHOT_SIZES:
+        return False
+    match_text = f"{shot.visual_desc}\n{kf.desc}\n{prompt}"
+    return bool(_FACE_DETAIL_TEXT_RE.search(match_text)) and not _BODY_ONLY_SHOT_RE.search(match_text)
+
+
+def _enhance_face_detail_prompt(prompt: str) -> str:
+    """Remove face-softening/obstruction clauses without changing the saved director prompt."""
+    enhanced = prompt
+    for pattern, replacement in _FACE_PROMPT_REPLACEMENTS:
+        enhanced = pattern.sub(replacement, enhanced)
+    enhanced = re.sub(r"[ \t]{2,}", " ", enhanced)
+    enhanced = re.sub(r"，\s*，", "，", enhanced).strip()
+    if _FACE_DETAIL_PROMPT_SUFFIX not in enhanced:
+        enhanced = f"{enhanced}\n{_FACE_DETAIL_PROMPT_SUFFIX}".strip()
+    return enhanced
+
+
+def _face_reference_score(item: KeyframeReferenceItem, match_text: str) -> int:
+    metadata = f"{item.label}\n{item.description}\n{' '.join(item.aliases)}".casefold()
+    score = 100 if _FACE_REFERENCE_RE.search(metadata) else 0
+    for shot_hints, reference_hints in _FACE_ANGLE_HINTS:
+        if any(hint in match_text for hint in shot_hints) and any(hint in metadata for hint in reference_hints):
+            score += 20
+    return score
+
+
+def _prioritize_face_references(
+    entries: list[tuple[KeyframeReferenceItem, Path]],
+    shot: Shot,
+    match_text: str,
+) -> list[tuple[KeyframeReferenceItem, Path]]:
+    """Limit shared assets to one face, optional wardrobe, and one scene for facial shots."""
+    character_positions = [idx for idx, (item, _path) in enumerate(entries) if item.role == "character"]
+    if not character_positions:
+        return entries
+
+    best_character = max(
+        character_positions,
+        key=lambda idx: _face_reference_score(entries[idx][0], match_text),
+    )
+    has_face_reference = any(_face_reference_score(entries[idx][0], match_text) >= 100 for idx in character_positions)
+    wardrobe_kept = False
+    scene_kept = False
+    prioritized: list[tuple[KeyframeReferenceItem, Path]] = []
+
+    for idx, (item, abs_path) in enumerate(entries):
+        # Explicit keyframe/local references are director choices and remain untouched.
+        if item.source != "project_asset":
+            prioritized.append((item, abs_path))
+            continue
+        if item.role == "character":
+            metadata = f"{item.label}\n{item.description}\n{' '.join(item.aliases)}"
+            keep_wardrobe = (
+                shot.shot_size == "medium"
+                and has_face_reference
+                and idx != best_character
+                and not wardrobe_kept
+                and bool(_WARDROBE_REFERENCE_RE.search(metadata))
+            )
+            if idx == best_character or keep_wardrobe:
+                prioritized.append((item, abs_path))
+                wardrobe_kept = wardrobe_kept or keep_wardrobe
+            continue
+        if item.role == "scene":
+            if not scene_kept:
+                prioritized.append((item, abs_path))
+                scene_kept = True
+            continue
+        prioritized.append((item, abs_path))
+    return prioritized
+
+
+def _filter_generation_references(
+    ref_entries: list[tuple[KeyframeReferenceItem, Path]],
+    prompt: str,
+    shot: Shot,
+    kf: KeyframeItem,
+    use_character_anchor: bool,
+    face_priority: bool = False,
+) -> tuple[list[tuple[KeyframeReferenceItem, Path]], str]:
+    """Keep relevant project assets and remap every surviving <Picture N> tag."""
+    referenced_indexes = {int(match.group(1)) for match in _PICTURE_TAG_RE.finditer(prompt)}
+    match_text = f"{shot.visual_desc}\n{kf.desc}\n{prompt}".casefold()
+    selected: list[tuple[KeyframeReferenceItem, Path]] = []
+    selected_old_indexes: list[int] = []
+
+    for old_index, (item, abs_path) in enumerate(ref_entries, 1):
+        is_project_asset = item.source == "project_asset"
+        keep = True
+        if is_project_asset:
+            if referenced_indexes:
+                keep = old_index in referenced_indexes
+            else:
+                terms = [item.label, *item.aliases]
+                keep = any(term.strip() and term.strip().casefold() in match_text for term in terms)
+                keep = keep or (item.role == "character" and use_character_anchor)
+        if not keep:
+            continue
+        selected.append((item, abs_path))
+        selected_old_indexes.append(old_index)
+
+    if face_priority:
+        prioritized = _prioritize_face_references(selected, shot, match_text)
+        kept_positions = {id(abs_path) for _item, abs_path in prioritized}
+        selected_old_indexes = [
+            old_index
+            for old_index, (_item, abs_path) in zip(selected_old_indexes, selected)
+            if id(abs_path) in kept_positions
+        ]
+        selected = prioritized
+
+    index_map = {old_index: new_index for new_index, old_index in enumerate(selected_old_indexes, 1)}
+
+    def remap_tag(match: re.Match[str]) -> str:
+        new_index = index_map.get(int(match.group(1)))
+        return f"<Picture {new_index}>" if new_index is not None else ""
+
+    remapped_prompt = _PICTURE_TAG_RE.sub(remap_tag, prompt)
+    remapped_prompt = re.sub(r"[ \t]{2,}", " ", remapped_prompt).strip()
+    return selected, remapped_prompt
 
 
 async def recommend_shot_keyframes(
@@ -536,7 +742,9 @@ async def generate_keyframe_image_prompt(
     ]
 
     pdir = workspace.project_dir(slug)
-    ref_entries, inherited_refs = _collect_effective_ref_entries(pdir, shot, kf)
+    ref_entries, inherited_refs = _collect_effective_ref_entries(
+        pdir, shot, kf, workspace.load_project_assets(slug)
+    )
     ref_meta, ref_abs_paths = _build_reference_context(ref_entries)
 
     user_context = {
@@ -565,17 +773,16 @@ async def generate_keyframe_image_prompt(
     ]
     if ref_meta:
         prompt_parts.append(_format_ref_picture_hint(ref_meta))
+        prompt_parts.append(
+            "请仔细查看以上附带参考图，在 image_prompt 中用 <Picture N> 绑定当前帧实际需要的参考图实体。"
+            "当前帧自有或同镜继承的参考图继续遵循原有一致性要求；项目共享资产仅在与当前帧的主体、人物、物品、场景或风格直接相关时引用，"
+            "无关资产不要写入 <Picture N>，也不要把其中的人物或物品强行加入画面。"
+            "若已引用参考图的实景实体与文字描述冲突，以参考图实体为准，并保留景别、运镜、雾效、光线与胶片影调。"
+        )
         if inherited_refs:
             prompt_parts.append(
-                "注意：本组参考图挂载在同镜其他关键帧上并已自动共享给当前帧（与生图时传入的 <Picture 1>、<Picture 2> 等序号严格一致）。"
-                "请在严格保持当前帧景别、运镜、视角变化（例如从全景推近至某对象特写）及同行关键帧连续性的前提下，"
-                "为当前帧画面中出现的相同建筑、载具、人物或环境实体显式标注对应的 <Picture N> 标记并以参考图实体为准；"
-                "若某张参考图对应的物体因景别推进而未在本帧出镜，则无需强行写入。"
-            )
-        else:
-            prompt_parts.append(
-                "请仔细查看以上附带参考图，在 image_prompt 中显式写明 <Picture 1>、<Picture 2> 等标记绑定各参考图实体；"
-                "若参考图实景实体与原文字描述冲突，以参考图实体为准替换主体描写并保留景别、雾效、光线与胶片影调。"
+                "注意：部分参考图挂载在同镜其他关键帧上并已自动共享给当前帧。"
+                "请保持当前帧景别、运镜、视角变化及同行关键帧连续性；若对应物体因景别推进而未在本帧出镜，则无需强行写入。"
             )
     user_prompt = "\n\n".join(prompt_parts)
 
@@ -711,7 +918,9 @@ async def cocreate_keyframe_prompt_turn(
     }
 
     pdir = workspace.project_dir(slug)
-    ref_entries, _inherited_refs = _collect_effective_ref_entries(pdir, shot, kf)
+    ref_entries, _inherited_refs = _collect_effective_ref_entries(
+        pdir, shot, kf, workspace.load_project_assets(slug)
+    )
     ref_meta, ref_abs_paths = _build_reference_context(ref_entries)
 
     context_block = {
@@ -752,6 +961,7 @@ async def cocreate_keyframe_prompt_turn(
                 '提醒：只要你在 reply 中给出了提示词优化建议或改动方案，就必须把修订后的完整内容同步写入 prompt_patch！'
                 + (
                     ' 如有参考图，请在修订后的 image_prompt 中保持或显式写入 <Picture 1>、<Picture 2> 等标记绑定对应对象。'
+                    '项目共享资产只在当前帧确实相关时引用，不得强行加入无关人物、物品或场景。'
                     if ref_meta
                     else ''
                 )
@@ -840,8 +1050,9 @@ async def _fuse_prompt_with_references(
         "你是电影摄影指导兼 MiniMax H3 Image 多参考图提示词融合专家。\n"
         "用户挂载了 1 张或多张参考图片（按 <Picture 1>、<Picture 2>…… 顺序传入），"
         "但当前生图提示词尚未写入 <Picture N> 引用标记，可能导致主体形态与参考图真实实体冲突。\n"
-        "请把用户的当前生图提示词改写为**显式绑定全部参考图**的 80–160 字流畅中文视觉提示词：\n"
-        "1. 仔细查看附带的每一张参考图，在正文里明确写出全部 `<Picture 1>`、`<Picture 2>`…… 来锁定对应的真实建筑、物体、装备或氛围；\n"
+        "请把用户的当前生图提示词改写为**正确绑定所需参考图**的 80–160 字流畅中文视觉提示词：\n"
+        "1. 仔细查看附带的参考图，用 `<Picture 1>`、`<Picture 2>`…… 锁定对应的真实人物、建筑、物体、装备或氛围；"
+        "当前帧/同镜参考图按原要求绑定，项目共享资产只在当前帧确实相关时引用，不得强行加入无关内容；\n"
         "2. **冲突覆盖**：若原提示词描写了与参考图实体冲突的具体造型（例如原词写“帐篷/老卡车”，而 `<Picture 1>` 实景是黄色多层现代营房建筑），"
         "必须用 `<Picture 1>` 等参考图中的真实实体替换冲突的旧主体描写，同时忠实保留原提示词的景别焦段、天气浓雾、光源方向、色温冷暖与胶片颗粒质感；\n"
         "3. 若有多张参考图，请写清 `<Picture 1>`、`<Picture 2>`…… 在同一镜头画面里的空间布局、尺度关系与统一受光；\n"
@@ -854,7 +1065,7 @@ async def _fuse_prompt_with_references(
             _format_ref_picture_hint(ref_meta),
             f"### 关键帧画面描述\n{keyframe_desc or '（无）'}",
             f"### 当前生图提示词\n{current_prompt}",
-            "请查看上述附带图片，输出改写后显式包含全部 <Picture N> 的 image_prompt JSON。",
+            "请查看上述附带图片，输出改写后用 <Picture N> 绑定所需参考图的 image_prompt JSON；无关项目共享资产不要引用。",
         ]
     )
 
@@ -913,11 +1124,60 @@ async def generate_keyframe_image(
         kf.image_prompt = prompt_override.strip()
 
     aspect_ratio = brief.aspect_ratio or cfg.aspect_ratio
-    width, height = (576, 1024) if aspect_ratio == "9:16" else (1024, 576)
+    use_character_anchor = False if brief.no_protagonist else kf.use_character_anchor
+    face_priority = _is_face_detail_shot(shot, kf, effective_prompt, use_character_anchor)
+    if face_priority:
+        # H3 accepts 32-aligned dimensions up to 4096. This is real generation
+        # resolution, not a post-generation stretch; all other shots stay unchanged.
+        width, height = (864, 1536) if aspect_ratio == "9:16" else (1536, 864)
+    else:
+        width, height = (576, 1024) if aspect_ratio == "9:16" else (1024, 576)
     used_seed = seed if seed is not None and seed >= 0 else secrets.randbelow(2**31)
 
     pdir = workspace.project_dir(slug)
-    ref_entries, inherited_refs = _collect_effective_ref_entries(pdir, shot, kf) if use_reference else ([], False)
+    ref_entries, inherited_refs = (
+        _collect_effective_ref_entries(pdir, shot, kf, workspace.load_project_assets(slug))
+        if use_reference
+        else ([], False)
+    )
+
+    h3_prompt = _enhance_face_detail_prompt(effective_prompt) if face_priority else effective_prompt
+    if face_priority and ref_entries:
+        # Reduce reference competition before Qwen4-VL fusion as well as before H3.
+        ref_entries, h3_prompt = _filter_generation_references(
+            ref_entries,
+            h3_prompt,
+            shot,
+            kf,
+            use_character_anchor=use_character_anchor,
+            face_priority=True,
+        )
+
+    auto_fused = False
+    if (
+        ref_entries
+        and not _PICTURE_TAG_RE.search(h3_prompt)
+        and llm is not None
+    ):
+        fused = await _fuse_prompt_with_references(
+            llm=llm,
+            current_prompt=h3_prompt,
+            keyframe_desc=kf.desc,
+            ref_entries=ref_entries,
+            no_protagonist=brief.no_protagonist,
+        )
+        if fused:
+            h3_prompt = fused
+            auto_fused = True
+
+    ref_entries, h3_prompt = _filter_generation_references(
+        ref_entries,
+        h3_prompt,
+        shot,
+        kf,
+        use_character_anchor=use_character_anchor,
+        face_priority=face_priority,
+    )
     references: list[ReferenceSlot] = [
         ReferenceSlot(
             path=str(abs_path),
@@ -927,24 +1187,6 @@ async def generate_keyframe_image(
         )
         for item, abs_path in ref_entries
     ]
-
-    h3_prompt = effective_prompt
-    auto_fused = False
-    if (
-        references
-        and not re.search(r"<Picture\s+\d+>", effective_prompt, flags=re.IGNORECASE)
-        and llm is not None
-    ):
-        fused = await _fuse_prompt_with_references(
-            llm=llm,
-            current_prompt=effective_prompt,
-            keyframe_desc=kf.desc,
-            ref_entries=ref_entries,
-            no_protagonist=brief.no_protagonist,
-        )
-        if fused:
-            h3_prompt = fused
-            auto_fused = True
 
     clean_kf_id = workspace._validate_slug(kf.id)
     existing_history = _discover_keyframe_history(pdir, kf)
@@ -980,9 +1222,13 @@ async def generate_keyframe_image(
     saved = workspace.save_variant(slug, doc, activate=True)
     meta = {
         "used_reference_count": len(references),
+        "used_project_asset_count": sum(1 for item, _path in ref_entries if item.source == "project_asset"),
         "used_prompt": h3_prompt,
         "auto_fused_references": auto_fused,
         "inherited_shot_references": inherited_refs,
+        "face_detail_optimized": face_priority,
+        "generation_width": width,
+        "generation_height": height,
     }
     return saved, kf, rel_path, meta
 

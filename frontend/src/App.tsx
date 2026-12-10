@@ -10,6 +10,7 @@ import { ProgressivePlayer } from './components/ProgressivePlayer'
 import { ProjectLauncher } from './components/ProjectLauncher'
 import { ProjectManagerModal } from './components/ProjectManagerModal'
 import { ReferenceLibraryModal } from './components/ReferenceLibraryModal'
+import { ReplaceMediaModal } from './components/ReplaceMediaModal'
 import { StoryboardRegenModal } from './components/StoryboardRegenModal'
 import { TimelineTrack } from './components/TimelineTrack'
 import { TopPipelineBar } from './components/TopPipelineBar'
@@ -52,6 +53,7 @@ export function App() {
   const [isPlaying, setIsPlaying] = useState(false)
 
   const [createOpen, setCreateOpen] = useState(false)
+  const [replaceMediaOpen, setReplaceMediaOpen] = useState(false)
   const [manageOpen, setManageOpen] = useState(false)
   const [managingSlug, setManagingSlug] = useState<string | null>(null)
   const [diffOpen, setDiffOpen] = useState(false)
@@ -184,6 +186,7 @@ export function App() {
     setPromptCoCreateTarget(null)
     setVideoPromptCoCreateShotId(null)
     setStoryboardRegenOpen(false)
+    setReplaceMediaOpen(false)
     setRefPlanOpen(false)
     setKeyframeRecommendInfo(null)
     setVideoJobs([])
@@ -511,6 +514,35 @@ export function App() {
       await loadProjectData(activeSlug)
       setProjects(await studioApi.listProjects())
     } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleReplaceMedia(form: FormData) {
+    if (!activeSlug) return
+    setBannerError(null)
+    setBusyAction('replace_media')
+    let replaced = false
+    try {
+      await studioApi.replaceProjectMedia(activeSlug, form)
+      replaced = true
+      setReplaceMediaOpen(false)
+      setCurrentTime(0)
+      setIsPlaying(false)
+      setSelectedShotId(null)
+      setSectionRefineInfo(null)
+      setActiveStep(1)
+      await loadProjectData(activeSlug)
+      await studioApi.analyzeAudio(activeSlug)
+      await loadProjectData(activeSlug)
+      await refreshProjectLists()
+    } catch (err) {
+      if (replaced) {
+        await loadProjectData(activeSlug)
+        await refreshProjectLists().catch(() => undefined)
+      }
       setBannerError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusyAction(null)
@@ -1096,8 +1128,8 @@ export function App() {
   )
   const audioUrl = useMemo(() => {
     if (!activeSlug || !projectDetail?.project.audio_file) return null
-    return `/api/projects/${activeSlug}/media/${projectDetail.project.audio_file}`
-  }, [activeSlug, projectDetail?.project.audio_file])
+    return `/api/projects/${activeSlug}/media/${projectDetail.project.audio_file}?v=${encodeURIComponent(projectDetail.project.updated_at)}`
+  }, [activeSlug, projectDetail?.project.audio_file, projectDetail?.project.updated_at])
 
   const activeVideoJobCount = useMemo(
     () => videoJobs.filter((j) => j.status === 'queued' || j.status === 'running').length,
@@ -1264,6 +1296,14 @@ export function App() {
                 onClearSectionHistory={handleClearSectionHistory}
                 onRefineSections={handleRefineSections}
                 onAnalyzeAudio={handleAnalyzeAudio}
+                onOpenReplaceMedia={() => {
+                  setBannerError(null)
+                  if (autopilotRunning || hasActiveVideoJobs) {
+                    setBannerError('当前有视频或全自动制作任务正在运行，请完成或取消后再更换歌曲与歌词。')
+                    return
+                  }
+                  setReplaceMediaOpen(true)
+                }}
                 sectionRefineInfo={
                   sectionRefineInfo?.slug === activeSlug ? sectionRefineInfo : null
                 }
@@ -1341,6 +1381,21 @@ export function App() {
           error={bannerError}
           onClose={() => setCreateOpen(false)}
           onCreate={handleCreateProject}
+        />
+      )}
+
+      {activeSlug && projectDetail && replaceMediaOpen && (
+        <ReplaceMediaModal
+          open={replaceMediaOpen}
+          project={projectDetail.project}
+          currentLyricsText={projectDetail.lyrics_text}
+          submitting={busyAction === 'replace_media'}
+          error={bannerError}
+          onClose={() => {
+            setReplaceMediaOpen(false)
+            setBannerError(null)
+          }}
+          onReplace={handleReplaceMedia}
         />
       )}
 
@@ -1480,6 +1535,11 @@ export function App() {
         onSelectProject={(slug) => setActiveSlug(slug)}
         onToggleArchive={handleToggleArchive}
         onDeleteProject={handleDeleteProject}
+        onOpenCreate={() => {
+          setManageOpen(false)
+          setBannerError(null)
+          setCreateOpen(true)
+        }}
       />
     </div>
   )

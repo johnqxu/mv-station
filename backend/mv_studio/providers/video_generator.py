@@ -467,6 +467,12 @@ class VideoJobManager:
         items.sort(key=lambda j: j.created_at, reverse=True)
         return items
 
+    def discard_project(self, slug: str) -> None:
+        """Drop finished job history after the project's media has been replaced."""
+        for job_id, job in list(self._jobs.items()):
+            if job.slug == slug:
+                del self._jobs[job_id]
+
     def get_job(self, slug: str, job_id: str) -> VideoJobState:
         job = self._jobs.get(job_id)
         if job is None or job.slug != slug:

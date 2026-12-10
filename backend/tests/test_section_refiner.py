@@ -327,3 +327,44 @@ def test_analyze_lyric_repetition_detects_full_cycle_and_triple_chorus(tmp_works
     assert rep_march["is_full_cycle_repeat"] is False
     occ_counts = sorted(g["occurrences"] for g in rep_march["block_groups"])
     assert occ_counts == [2, 3]
+
+
+def test_sanitize_aligns_interlude_start_after_lrc_sung_tail():
+    from mv_studio.providers.section_refiner import _sanitize_refined_sections
+
+    lyrics = [
+        LyricLine(start_s=70.93, end_s=74.14, text="副歌第一句"),
+        LyricLine(start_s=74.14, end_s=78.32, text="副歌第二句"),
+        LyricLine(start_s=78.32, end_s=84.56, text="副歌第三句"),
+        LyricLine(start_s=84.56, end_s=92.43, text="副歌第四句"),
+        LyricLine(start_s=92.43, end_s=128.21, text="副歌末句拖音后进入长间奏"),
+        LyricLine(start_s=128.21, end_s=135.30, text="下一段主歌"),
+    ]
+    music = MusicStructure(
+        audio_path="audio/song.m4a",
+        duration_s=156.36,
+        bpm=120.0,
+        downbeats=[97.388],
+        energy_curve=[EnergyPoint(t=round(i * 0.25, 2), rms=0.65) for i in range(626)],
+        lyrics_alignment_source="lrc",
+        lyrics=lyrics,
+    )
+    plan = RefinedSectionsPlan.model_validate(
+        {
+            "summary": "声学边界略早，需校正副歌尾音归属。",
+            "sections": [
+                {"role": "verse", "start_s": 0.0, "end_s": 70.93, "reason": "主歌"},
+                {"role": "chorus", "start_s": 70.93, "end_s": 95.388, "reason": "副歌"},
+                {"role": "interlude", "start_s": 95.388, "end_s": 128.21, "reason": "间奏"},
+                {"role": "verse", "start_s": 128.21, "end_s": 156.36, "reason": "下一段"},
+            ],
+        }
+    )
+
+    sections, _reasons = _sanitize_refined_sections(plan, music)
+
+    assert sections[1].label == "chorus_1"
+    assert sections[1].end_s == 97.388
+    assert sections[2].label == "interlude_1"
+    assert sections[2].start_s == 97.388
+    assert sections[2].end_s == 128.21

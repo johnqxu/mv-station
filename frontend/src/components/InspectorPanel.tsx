@@ -10,6 +10,7 @@ import {
   Edit3,
   History,
   Lock,
+  Music2,
   Plus,
   RefreshCw,
   Save,
@@ -80,6 +81,7 @@ interface InspectorPanelProps {
   onClearSectionHistory: (keepActive: boolean) => Promise<void>
   onRefineSections: () => Promise<void>
   onAnalyzeAudio: () => Promise<void>
+  onOpenReplaceMedia: () => void
   sectionRefineInfo: {
     summary: string
     reasons: Record<string, string>
@@ -258,6 +260,7 @@ export function InspectorPanel({
   onClearSectionHistory,
   onRefineSections,
   onAnalyzeAudio,
+  onOpenReplaceMedia,
   sectionRefineInfo,
   onDismissRefineInfo,
   onGenerateStoryboard,
@@ -474,6 +477,16 @@ export function InspectorPanel({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
+                disabled={busyAction !== null}
+                onClick={onOpenReplaceMedia}
+                title="更换当前项目的歌曲或歌词，并归档旧制作内容"
+                className="flex items-center gap-1 rounded border border-hairline bg-canvas px-2 py-1.5 text-[11px] text-ink hover:border-amber-cinema/60 disabled:opacity-45"
+              >
+                <Music2 className="h-3 w-3" />
+                换歌/歌词
+              </button>
+              <button
+                type="button"
                 disabled={step1Locked || busyAction !== null}
                 onClick={onAnalyzeAudio}
                 title="重跑音频特征与节拍识别"
@@ -631,6 +644,14 @@ export function InspectorPanel({
               <div className="rounded bg-console px-2.5 py-2">
                 <span className="text-muted">核心主题：</span>
                 <span className="text-ink/95">{brief.theme?.trim() || '（待补充主题故事）'}</span>
+              </div>
+              <div className="rounded bg-console px-2.5 py-2">
+                <span className="text-muted">主角外观设定：</span>
+                <span className="whitespace-pre-wrap break-words text-ink/95">
+                  {brief.no_protagonist
+                    ? '当前为无主角群像模式，不启用主角描述。'
+                    : brief.protagonist?.trim() || '（待补充主角外观设定）'}
+                </span>
               </div>
               <div className="rounded bg-console px-2.5 py-2">
                 <span className="text-muted">视觉风格与材质：</span>

@@ -3,11 +3,10 @@
 import json
 import math
 import re
-import statistics
 from difflib import SequenceMatcher
 from typing import Any
 
-from mv_studio.core.audio_analyzer import MOOD_BY_ROLE
+from mv_studio.core.audio_analyzer import MOOD_BY_ROLE, _estimate_lrc_instrumental_gap_start
 from mv_studio.core.workspace import WorkspaceManager
 from mv_studio.providers.base import LLMProvider
 from mv_studio.schemas import (
@@ -70,34 +69,18 @@ def _detect_lrc_instrumental_gaps(music: MusicStructure) -> list[dict[str, Any]]
     if music.lyrics_alignment_source != "lrc" or len(music.lyrics) < 3:
         return []
 
-    non_last_spans = [
-        ln.end_s - ln.start_s
-        for ln in music.lyrics[:-1]
-        if 0.5 < (ln.end_s - ln.start_s) <= 6.5
-    ]
-    typical_line_s = statistics.median(non_last_spans) if non_last_spans else 4.5
-    typical_line_s = min(5.2, max(3.2, float(typical_line_s)))
-
     gaps: list[dict[str, Any]] = []
     for idx, ln in enumerate(music.lyrics[:-1]):
+        estimated = _estimate_lrc_instrumental_gap_start(
+            music.lyrics,
+            idx,
+            downbeats=music.downbeats,
+        )
+        if estimated is None:
+            continue
+        gap_start, typical_line_s = estimated
         span = ln.end_s - ln.start_s
-        if span < typical_line_s + 2.8:
-            continue
-
-        est_vocal_end = round(ln.start_s + typical_line_s, 3)
-        gap_start = est_vocal_end
-        db_candidates = [
-            db
-            for db in music.downbeats
-            if abs(db - est_vocal_end) <= 0.8 and (ln.start_s + 2.5) <= db <= (ln.end_s - 2.8)
-        ]
-        if db_candidates:
-            best_db = min(db_candidates, key=lambda db: abs(db - est_vocal_end))
-            gap_start = round(best_db, 3)
-
         gap_dur = round(ln.end_s - gap_start, 3)
-        if gap_dur < 2.8:
-            continue
 
         avg_e, _ = _range_energy(music, gap_start, ln.end_s, effective_end=None)
         if avg_e < 0.08:
@@ -352,6 +335,35 @@ def _sanitize_refined_sections(
 
     if not raw_items:
         raise ValueError("模型输出的乐段时间区间全部无效。")
+
+    # LRC has no true line-end timestamps. When a long final vocal line is
+    # followed by an instrumental gap, do not let an acoustic/LLM cut place
+    # the estimated sung tail inside the interlude. Limit corrections to the
+    # matching gap and a small window so genuine instrumental sections remain intact.
+    if music.lyrics_alignment_source == "lrc":
+        gaps = _detect_lrc_instrumental_gaps(music)
+        for idx in range(1, len(raw_items)):
+            prev = raw_items[idx - 1]
+            cur = raw_items[idx]
+            if prev["role"] not in VOCAL_ROLES or cur["role"] != "interlude":
+                continue
+            boundary = float(cur["start_s"])
+            candidates = []
+            for gap in gaps:
+                gap_start = float(gap["start_s"])
+                gap_end = float(gap["end_s"])
+                delta = gap_start - boundary
+                if (
+                    abs(gap_end - float(cur["end_s"])) <= 0.75
+                    and -0.8 <= delta <= 4.5
+                    and gap_start > float(prev["start_s"]) + 1.5
+                    and gap_start < float(cur["end_s"]) - 1.5
+                ):
+                    candidates.append((abs(delta), gap_start))
+            if candidates:
+                corrected = min(candidates)[1]
+                prev["end_s"] = corrected
+                cur["start_s"] = corrected
 
     # Gently snap non-leading vocal section starts to exact LRC/SRT lyric starts within 0.6s
     if music.lyrics_alignment_source in ("lrc", "srt") and music.lyrics:

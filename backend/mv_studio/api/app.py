@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from mv_studio.api.routes import auth, autopilot, exports, gallery, keyframes, projects, storyboard, system, videos
+from mv_studio.api.routes import assets, auth, autopilot, exports, gallery, keyframes, projects, storyboard, system, videos
 from mv_studio.config import Settings, get_settings
 from mv_studio.core.auth import LoginRateLimiter, extract_authenticated_user
 from mv_studio.core.watcher import ProjectWatcherHub
@@ -89,6 +89,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth.router)
     app.include_router(system.router)
     app.include_router(projects.router)
+    app.include_router(assets.router)
     app.include_router(storyboard.router)
     app.include_router(keyframes.router)
     app.include_router(videos.router)

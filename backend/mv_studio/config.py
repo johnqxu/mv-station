@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     workspace_dir: Path | None = None
 
     llm_base_url: str = "http://127.0.0.1:8003/v1"
-    llm_model: str = "Qwen4-35B-A3B-Uncensored-oQ4e-mtp"
+    llm_model: str = "Qwen4-35B-A3B-Uncensored-MLX-oQ8"
     llm_api_key: str = "local"
 
     h3_image_url: str = "http://127.0.0.1:8004"

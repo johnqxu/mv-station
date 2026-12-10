@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Eye, EyeOff, FolderOpen, Trash2, X } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { Eye, EyeOff, FolderOpen, FolderPlus, Trash2, X } from 'lucide-react'
 import type { ProjectSummary } from '../types/studio'
 
 interface ProjectManagerModalProps {
@@ -11,6 +11,7 @@ interface ProjectManagerModalProps {
   onSelectProject: (slug: string) => void
   onToggleArchive: (slug: string, archived: boolean) => Promise<void>
   onDeleteProject: (slug: string) => Promise<void>
+  onOpenCreate?: () => void
 }
 
 export function ProjectManagerModal({
@@ -22,9 +23,19 @@ export function ProjectManagerModal({
   onSelectProject,
   onToggleArchive,
   onDeleteProject,
+  onOpenCreate,
 }: ProjectManagerModalProps) {
   const [showArchived, setShowArchived] = useState(true)
   const [confirmDeleteSlug, setConfirmDeleteSlug] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [open, onClose])
 
   if (!open) return null
 
@@ -39,12 +50,27 @@ export function ProjectManagerModal({
           <div>
             <h2 className="text-base font-semibold text-ink">项目管理</h2>
             <p className="text-xs text-muted">
-              隐藏的项目会从顶部下拉列表移除但保留磁盘文件，随时可恢复；永久删除会清除整个项目目录。
+              隐藏的项目会从项目清单移除但保留磁盘文件，随时可恢复；永久删除会清除整个项目目录。
             </p>
           </div>
-          <button type="button" onClick={onClose} className="text-muted hover:text-ink">
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            {onOpenCreate && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose()
+                  onOpenCreate()
+                }}
+                className="flex items-center gap-1.5 rounded border border-hairline bg-elevated px-2.5 py-1.5 text-xs font-medium text-ink transition hover:border-amber-cinema/60 hover:text-amber-cinema"
+              >
+                <FolderPlus className="h-3.5 w-3.5 text-amber-cinema" />
+                新建项目
+              </button>
+            )}
+            <button type="button" onClick={onClose} className="text-muted hover:text-ink">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Filter Bar */}

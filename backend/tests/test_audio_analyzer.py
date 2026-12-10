@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 
 from mv_studio.core.audio_analyzer import (
+    _estimate_lrc_instrumental_gap_start,
     _find_effective_audio_end,
     _insert_instrumental_interlude_splits,
     _label_sections,
@@ -153,3 +154,48 @@ def test_snap_boundaries_to_lyrics_interlude_and_no_silent_outro():
     labels = [s.label for s in sections]
     assert labels == ["intro", "verse_1", "chorus_1", "interlude_1", "verse_2", "chorus_2"]
     assert "outro" not in labels
+
+
+def test_lrc_long_final_vocal_line_inserts_estimated_sung_tail_boundary():
+    lyrics = [
+        LyricLine(start_s=70.93, end_s=74.14, text="副歌第一句"),
+        LyricLine(start_s=74.14, end_s=78.32, text="副歌第二句"),
+        LyricLine(start_s=78.32, end_s=84.56, text="副歌第三句"),
+        LyricLine(start_s=84.56, end_s=92.43, text="副歌第四句"),
+        LyricLine(start_s=92.43, end_s=128.21, text="副歌末句拖音后进入长间奏"),
+        LyricLine(start_s=128.21, end_s=135.30, text="下一段主歌"),
+    ]
+    splits = _insert_instrumental_interlude_splits(
+        [0.0, 70.93, 95.388, 128.21, 156.36],
+        lyrics,
+        156.36,
+        downbeats=[97.388],
+        is_lrc=True,
+    )
+
+    assert splits == [0.0, 70.93, 95.388, 97.388, 128.21, 156.36]
+
+
+def test_lrc_gap_estimate_resists_short_metadata_and_refrain_lines():
+    spans = [
+        2.83, 2.84, 2.84, 2.84, 2.84, 2.86, 3.13, 3.21, 3.28,
+        4.18, 4.24, 4.38, 4.48, 6.24, 6.38, 6.41, 6.45,
+        35.78,  # 副歌末句 + 长间奏
+        6.50,
+    ]
+    lyrics = []
+    start = 23.0
+    for idx, span in enumerate(spans):
+        end = round(start + span, 3)
+        lyrics.append(LyricLine(start_s=round(start, 3), end_s=end, text=f"第{idx + 1}句"))
+        start = end
+
+    estimated = _estimate_lrc_instrumental_gap_start(
+        lyrics,
+        17,
+        downbeats=[95.388, 97.036, 98.778],
+    )
+
+    assert estimated is not None
+    assert estimated[0] == 97.036
+    assert estimated[1] > 4.0

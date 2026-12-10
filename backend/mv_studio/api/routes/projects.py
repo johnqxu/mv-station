@@ -6,16 +6,24 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Path as FastA
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from mv_studio.api.deps import get_llm_provider, get_workspace
+from mv_studio.api.deps import (
+    get_autopilot_jobs,
+    get_export_jobs,
+    get_llm_provider,
+    get_video_jobs,
+    get_workspace,
+)
 from mv_studio.api.routes.storyboard import _enrich_storyboard
 from mv_studio.core.audio_analyzer import MOOD_BY_ROLE, analyze_audio
 from mv_studio.core.validator import validate_storyboard
 from mv_studio.core.workspace import WorkspaceManager
+from mv_studio.providers.autopilot import AutopilotJobManager
 from mv_studio.providers.base import LLMProvider
 from mv_studio.providers.brief_cocreator import cocreate_brief_turn
 from mv_studio.providers.keyframe_planner import auto_confirm_existing_keyframes
 from mv_studio.providers.section_refiner import refine_sections_with_llm
-from mv_studio.providers.video_generator import resolve_shot_video_inputs
+from mv_studio.providers.video_exporter import ExportJobManager
+from mv_studio.providers.video_generator import VideoJobManager, resolve_shot_video_inputs
 from mv_studio.schemas import BriefCoCreateSession, BriefConfig, MusicSection
 from mv_studio.schemas.storyboard import resolve_shot_media_level
 
@@ -111,6 +119,71 @@ async def create_project(
         "project": cfg,
         "brief": workspace.load_brief(cfg.slug),
     }
+
+
+@router.post("/{slug}/replace-media")
+async def replace_project_media(
+    slug: str,
+    audio: UploadFile | None = File(None),
+    lyrics_file: UploadFile | None = File(None),
+    lyrics_text: str | None = Form(None),
+    keep_lyrics: bool = Form(False),
+    clear_lyrics: bool = Form(False),
+    workspace: WorkspaceManager = Depends(get_workspace),
+    video_jobs: VideoJobManager = Depends(get_video_jobs),
+    autopilot_jobs: AutopilotJobManager = Depends(get_autopilot_jobs),
+    export_jobs: ExportJobManager = Depends(get_export_jobs),
+):
+    try:
+        workspace.get_project(slug)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    active_videos = [j for j in video_jobs.list_jobs(slug) if j.status in {"queued", "running"}]
+    autopilot = autopilot_jobs.get_job(slug)
+    export = export_jobs.get_job(slug)
+    if active_videos or (autopilot and autopilot.status == "running") or (export and export.status == "running"):
+        raise HTTPException(
+            status_code=409,
+            detail="当前项目有视频、全自动制作或导出任务正在运行，请先等待完成或取消后再更换歌曲与歌词。",
+        )
+
+    audio_bytes: bytes | None = None
+    audio_filename: str | None = None
+    if audio is not None and audio.filename:
+        audio_bytes = await audio.read()
+        audio_filename = audio.filename
+        if not audio_bytes:
+            raise HTTPException(status_code=400, detail="上传的音频文件为空。")
+
+    final_lyrics_text = lyrics_text
+    final_lyrics_name: str | None = None
+    if lyrics_file is not None and lyrics_file.filename:
+        raw_lyrics = await lyrics_file.read()
+        final_lyrics_text = raw_lyrics.decode("utf-8", errors="replace")
+        final_lyrics_name = lyrics_file.filename
+    if clear_lyrics:
+        final_lyrics_text = ""
+        final_lyrics_name = None
+
+    try:
+        cfg, archive = workspace.replace_project_media(
+            slug,
+            audio_filename=audio_filename,
+            audio_bytes=audio_bytes,
+            lyrics_filename=final_lyrics_name,
+            lyrics_text=final_lyrics_text,
+            keep_lyrics=keep_lyrics,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    video_jobs.discard_project(slug)
+    autopilot_jobs.discard_project(slug)
+    export_jobs.discard_project(slug)
+    return {"project": cfg, "archive": archive, "requires_analysis": True}
 
 
 @router.get("/{slug}")

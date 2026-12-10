@@ -17,6 +17,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { studioApi } from '../api/client'
+import { ProjectAssetPanel } from './ProjectAssetPanel'
 import type {
   GalleryStatusResponse,
   MissingRefWishlistResponse,
@@ -38,7 +39,7 @@ interface ReferenceLibraryModalProps {
   onSelectShot?: (shotId: string) => void
 }
 
-type ViewTab = 'review' | 'wishlist'
+type ViewTab = 'assets' | 'review' | 'wishlist'
 type StatusFilter = 'all' | ReferencePlanStatus
 
 const STATUS_META: Record<ReferencePlanStatus, { label: string; className: string }> = {
@@ -473,9 +474,9 @@ export function ReferenceLibraryModal({
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-ink">
-                  参考图智能推荐 · 本地向量图库匹配与缺失导出
+                  {tab === 'assets' ? '项目参考图中心 · 全项目共享资产' : '参考图智能推荐 · 本地向量图库匹配与缺失导出'}
                 </h2>
-                {galleryStatus?.available ? (
+                {tab !== 'assets' && (galleryStatus?.available ? (
                   <span className="mono-num rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
                     图库已连接 · {galleryStatus.total_images} 张
                   </span>
@@ -483,15 +484,18 @@ export function ReferenceLibraryModal({
                   <span className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300">
                     本地图库未就绪
                   </span>
-                )}
+                ))}
               </div>
               <p className="text-[11px] text-muted">
-                千问分析全片分镜 → CN-CLIP 检索图库素材 → 导演确认采纳或标为缺失 → 一键导出下载清单
+                {tab === 'assets'
+                  ? '统一维护主角、物品与场景参考图，生成提示词和关键帧图片时自动按相关性引用'
+                  : '千问分析全片分镜 → CN-CLIP 检索图库素材 → 导演确认采纳或标为缺失 → 一键导出下载清单'}
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {tab !== 'assets' && (
             <button
               type="button"
               disabled={busy !== null || shots.length === 0}
@@ -505,8 +509,9 @@ export function ReferenceLibraryModal({
               )}
               {items.length > 0 ? '千问重推全片（保留已采纳）' : '千问推荐全片参考图'}
             </button>
+            )}
 
-            {items.length > 0 && (
+            {tab !== 'assets' && items.length > 0 && (
               <button
                 type="button"
                 disabled={busy !== null || !galleryStatus?.available}
@@ -538,6 +543,17 @@ export function ReferenceLibraryModal({
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-canvas px-5 py-2 text-xs">
           <div className="flex items-center gap-2">
             <div className="flex items-center rounded border border-hairline bg-console p-0.5">
+              <button
+                type="button"
+                onClick={() => setTab('assets')}
+                className={`rounded px-3 py-1 font-medium transition ${
+                  tab === 'assets'
+                    ? 'bg-blue-500 text-white'
+                    : 'text-muted hover:text-ink'
+                }`}
+              >
+                项目共享资产
+              </button>
               <button
                 type="button"
                 onClick={() => setTab('review')}
@@ -593,6 +609,7 @@ export function ReferenceLibraryModal({
             )}
           </div>
 
+          {tab !== 'assets' && (
           <div className="flex items-center gap-3 text-[11px]">
             <label className="flex items-center gap-1.5 text-muted">
               <span>命中阈值</span>
@@ -617,10 +634,11 @@ export function ReferenceLibraryModal({
               手动补缺口
             </button>
           </div>
+          )}
         </div>
 
         {/* Manual requirement bar */}
-        {manualOpen && (
+        {tab !== 'assets' && manualOpen && (
           <div className="flex flex-wrap items-center gap-2 border-b border-hairline bg-elevated/60 px-5 py-2 text-xs">
             <select
               value={manualShotId}
@@ -665,7 +683,7 @@ export function ReferenceLibraryModal({
           </div>
         )}
 
-        {error && (
+        {error && tab !== 'assets' && (
           <div className="flex items-center justify-between border-b border-rose-500/40 bg-rose-950/60 px-5 py-2 text-xs text-rose-200">
             <span>{error}</span>
             <button type="button" onClick={() => setError(null)} className="underline">
@@ -675,7 +693,9 @@ export function ReferenceLibraryModal({
         )}
 
         {/* Main Body */}
-        {loading ? (
+        {tab === 'assets' ? (
+          <ProjectAssetPanel slug={slug} />
+        ) : loading ? (
           <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted">
             <Loader2 className="h-5 w-5 animate-spin text-amber-cinema" />
             正在读取向量图库与参考图计划...

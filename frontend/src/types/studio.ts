@@ -148,12 +148,30 @@ export interface KeyframeReferenceItem {
   label: string
   role: RefRole
   source: string
+  description?: string
+  aliases?: string[]
   orig_width: number
   orig_height: number
   width: number
   height: number
   upscaled: boolean
   upscale_method: string
+}
+
+export interface ProjectAssetItem extends KeyframeReferenceItem {
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface ProjectAssetLibraryResponse {
+  assets: ProjectAssetItem[]
+  total: number
+  enabled_count: number
+  max_assets: number
+  added?: ProjectAssetItem[]
+  added_count?: number
+  asset?: ProjectAssetItem
 }
 
 export interface KeyframeItem {

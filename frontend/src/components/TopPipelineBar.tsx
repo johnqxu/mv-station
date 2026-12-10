@@ -1,8 +1,11 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Activity,
   Bot,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  FolderOpen,
   FolderPlus,
   GitCompare,
   Layers,
@@ -10,6 +13,7 @@ import {
   Lock,
   LogOut,
   Radio,
+  Search,
   SlidersHorizontal,
   Table2,
 } from 'lucide-react'
@@ -86,6 +90,47 @@ export function TopPipelineBar({
   onLogout,
 }: TopPipelineBarProps) {
   const [showModels, setShowModels] = useState(false)
+  const [showProjectMenu, setShowProjectMenu] = useState(false)
+  const [projectQuery, setProjectQuery] = useState('')
+  const projectMenuRef = useRef<HTMLDivElement | null>(null)
+  const modelsMenuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!showProjectMenu && !showModels) return
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (projectMenuRef.current && !projectMenuRef.current.contains(target)) {
+        setShowProjectMenu(false)
+        setProjectQuery('')
+      }
+      if (modelsMenuRef.current && !modelsMenuRef.current.contains(target)) {
+        setShowModels(false)
+      }
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowProjectMenu(false)
+        setProjectQuery('')
+        setShowModels(false)
+      }
+    }
+    document.addEventListener('mousedown', handleMouseDown)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown)
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [showProjectMenu, showModels])
+
+  const activeProject = projects.find((p) => p.slug === activeSlug) ?? null
+  const normalizedQuery = projectQuery.trim().toLowerCase()
+  const filteredProjects = normalizedQuery
+    ? projects.filter(
+        (p) =>
+          p.title.toLowerCase().includes(normalizedQuery) ||
+          p.slug.toLowerCase().includes(normalizedQuery),
+      )
+    : projects
 
   const l1Plus = shots.filter((s) => s.media_level !== 'L0').length
   const l2Plus = shots.filter((s) => s.media_level === 'L2' || s.media_level === 'L3').length
@@ -127,8 +172,8 @@ export function TopPipelineBar({
   }
 
   return (
-    <header className="relative z-30 flex h-12 shrink-0 items-center justify-between border-b border-hairline bg-console px-3 text-sm">
-      {/* Left: Brand & Project Selector */}
+    <header className="relative z-30 flex h-12 shrink-0 items-center justify-between gap-2 border-b border-hairline bg-console px-3 text-sm">
+      {/* Left: Brand & Unified Project Entry */}
       <div className="flex items-center gap-2.5">
         <div className="flex items-center gap-2 pr-1">
           <div className="flex h-6 w-6 items-center justify-center rounded bg-amber-cinema/15 text-amber-cinema">
@@ -137,40 +182,140 @@ export function TopPipelineBar({
           <span className="font-semibold tracking-tight text-ink">MV 导演台</span>
         </div>
 
-        <select
-          aria-label="切换项目"
-          className="h-8 max-w-[190px] rounded border border-hairline bg-canvas px-2.5 text-xs text-ink focus:border-amber-cinema focus:outline-none"
-          value={activeSlug ?? ''}
-          onChange={(e) => {
-            if (e.target.value) onSelectProject(e.target.value)
-          }}
-        >
-          {projects.length === 0 && <option value="">暂无项目</option>}
-          {projects.map((p) => (
-            <option key={p.slug} value={p.slug}>
-              {p.title} ({p.slug})
-            </option>
-          ))}
-        </select>
+        <div className="relative" ref={projectMenuRef}>
+          <button
+            type="button"
+            aria-label="项目清单与管理"
+            aria-expanded={showProjectMenu}
+            aria-haspopup="menu"
+            title={
+              activeProject
+                ? `${activeProject.title} (${activeProject.slug}) — 点击切换、新建或管理项目`
+                : '切换、新建或管理项目'
+            }
+            onClick={() => {
+              setShowModels(false)
+              setShowProjectMenu((prev) => {
+                if (prev) setProjectQuery('')
+                return !prev
+              })
+            }}
+            className={`flex h-8 max-w-[220px] items-center gap-1.5 rounded border px-2.5 text-xs transition ${
+              showProjectMenu
+                ? 'border-amber-cinema bg-elevated text-ink'
+                : 'border-hairline bg-canvas text-ink hover:border-amber-cinema/60'
+            }`}
+          >
+            <FolderOpen className="h-3.5 w-3.5 shrink-0 text-amber-cinema" />
+            <span className="max-w-[180px] truncate font-medium">
+              {activeProject ? activeProject.title : '暂无项目'}
+            </span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 shrink-0 text-muted transition-transform ${
+                showProjectMenu ? 'rotate-180 text-ink' : ''
+              }`}
+            />
+          </button>
 
-        <button
-          type="button"
-          onClick={onOpenCreate}
-          className="flex h-8 items-center gap-1.5 rounded border border-hairline bg-elevated px-2.5 text-xs font-medium text-ink transition hover:border-amber-cinema/60 hover:text-amber-cinema"
-        >
-          <FolderPlus className="h-3.5 w-3.5" />
-          新建项目
-        </button>
+          {showProjectMenu && (
+            <div
+              role="menu"
+              aria-label="项目操作菜单"
+              className="absolute left-0 top-10 z-50 w-72 overflow-hidden rounded-lg border border-hairline bg-console shadow-2xl"
+            >
+              <div className="flex items-center justify-between border-b border-hairline px-3 py-2 text-xs">
+                <span className="font-medium text-ink">切换项目</span>
+                <span className="mono-num text-[11px] text-muted">{projects.length} 个</span>
+              </div>
 
-        <button
-          type="button"
-          onClick={onOpenManage}
-          title="隐藏或删除项目"
-          className="flex h-8 items-center gap-1.5 rounded border border-hairline bg-canvas px-2.5 text-xs text-muted transition hover:border-amber-cinema/60 hover:text-ink"
-        >
-          <SlidersHorizontal className="h-3.5 w-3.5" />
-          管理
-        </button>
+              {projects.length >= 6 && (
+                <div className="border-b border-hairline px-2.5 py-2">
+                  <div className="flex items-center gap-1.5 rounded border border-hairline bg-canvas px-2 py-1">
+                    <Search className="h-3.5 w-3.5 shrink-0 text-muted" />
+                    <input
+                      type="text"
+                      value={projectQuery}
+                      onChange={(e) => setProjectQuery(e.target.value)}
+                      placeholder="按项目名称或编号筛选..."
+                      className="w-full bg-transparent text-xs text-ink placeholder:text-muted/70 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="max-h-64 space-y-0.5 overflow-y-auto p-1.5">
+                {filteredProjects.length === 0 ? (
+                  <div className="px-2 py-4 text-center text-xs text-muted">
+                    {projects.length === 0 ? '暂无项目，点击下方新建' : '暂无匹配项目'}
+                  </div>
+                ) : (
+                  filteredProjects.map((p) => {
+                    const isCurrent = p.slug === activeSlug
+                    return (
+                      <button
+                        key={p.slug}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          onSelectProject(p.slug)
+                          setShowProjectMenu(false)
+                          setProjectQuery('')
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-left transition ${
+                          isCurrent
+                            ? 'border-amber-cinema/50 bg-amber-cinema/10 text-ink'
+                            : 'border-transparent text-ink hover:bg-elevated'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-xs font-medium text-ink">{p.title}</div>
+                          <div className="mono-num truncate text-[10px] text-muted">
+                            {p.shot_count} 镜 ·{' '}
+                            {p.duration_s > 0 ? `${p.duration_s.toFixed(0)}s` : '未解析'} ·{' '}
+                            {p.slug}
+                          </div>
+                        </div>
+                        {isCurrent && <Check className="h-3.5 w-3.5 shrink-0 text-amber-cinema" />}
+                      </button>
+                    )
+                  })
+                )}
+              </div>
+
+              <div className="space-y-1 border-t border-hairline bg-canvas/60 p-1.5">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setShowProjectMenu(false)
+                    setProjectQuery('')
+                    onOpenCreate()
+                  }}
+                  className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium text-ink transition hover:bg-elevated hover:text-amber-cinema"
+                >
+                  <FolderPlus className="h-3.5 w-3.5 shrink-0 text-amber-cinema" />
+                  <span>新建项目</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setShowProjectMenu(false)
+                    setProjectQuery('')
+                    onOpenManage()
+                  }}
+                  className="flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs text-muted transition hover:bg-elevated hover:text-ink"
+                >
+                  <span className="flex items-center gap-2">
+                    <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                    <span>管理项目</span>
+                  </span>
+                  <span className="text-[10px] text-muted/80">隐藏 / 删除</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Center: 5-step pipeline navigation */}
@@ -312,10 +457,14 @@ export function TopPipelineBar({
         </div>
 
         {/* Local models popover trigger */}
-        <div className="relative">
+        <div className="relative" ref={modelsMenuRef}>
           <button
             type="button"
-            onClick={() => setShowModels((v) => !v)}
+            onClick={() => {
+              setShowProjectMenu(false)
+              setProjectQuery('')
+              setShowModels((v) => !v)
+            }}
             className="flex h-8 items-center gap-1.5 rounded border border-hairline bg-canvas px-2.5 text-xs text-ink hover:border-amber-cinema/50"
           >
             <Activity

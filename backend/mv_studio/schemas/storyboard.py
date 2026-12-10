@@ -172,6 +172,8 @@ class KeyframeReferenceItem(BaseModel):
     label: str = ""
     role: RefRole = "subject"
     source: str = "upload"
+    description: str = ""
+    aliases: list[str] = Field(default_factory=list)
     orig_width: int = 0
     orig_height: int = 0
     width: int = 0
@@ -179,10 +181,21 @@ class KeyframeReferenceItem(BaseModel):
     upscaled: bool = False
     upscale_method: str = ""
 
-    @field_validator("id", "path", "label", "source", "upscale_method", mode="before")
+    @field_validator("id", "path", "label", "source", "description", "upscale_method", mode="before")
     @classmethod
     def _coerce_str(cls, value: Any) -> str:
         return "" if value is None else str(value)
+
+    @field_validator("aliases", mode="before")
+    @classmethod
+    def _coerce_aliases(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = re.split(r"[,，\n]+", value)
+        if not isinstance(value, list):
+            return []
+        return list(dict.fromkeys(str(item).strip() for item in value if str(item).strip()))[:12]
 
     @field_validator("role", mode="before")
     @classmethod
@@ -190,6 +203,21 @@ class KeyframeReferenceItem(BaseModel):
         raw = str(value or "").strip().lower()
         key = re.sub(r"[\s-]+", "_", raw)
         return _REF_ROLE_ALIASES.get(raw) or _REF_ROLE_ALIASES.get(key, "subject")
+
+
+class ProjectAssetItem(KeyframeReferenceItem):
+    """Reusable project-level visual asset shared by storyboard AI and image generation."""
+
+    enabled: bool = True
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class ProjectAssetDocument(BaseModel):
+    """Project asset library persisted as assets/project_assets.json."""
+
+    schema_version: str = "1.0"
+    assets: list[ProjectAssetItem] = Field(default_factory=list)
 
 
 class KeyframeItem(BaseModel):

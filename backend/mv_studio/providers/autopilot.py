@@ -187,6 +187,13 @@ class AutopilotJobManager:
     def get_job(self, slug: str) -> AutopilotJobState | None:
         return self._jobs_by_slug.get(slug)
 
+    def discard_project(self, slug: str) -> None:
+        """Drop finished job state after the project's media has been replaced."""
+        self._jobs_by_slug.pop(slug, None)
+        self._tasks.pop(slug, None)
+        self._cancel_events.pop(slug, None)
+        self._active_video_job_id.pop(slug, None)
+
     def _log(
         self,
         job: AutopilotJobState,

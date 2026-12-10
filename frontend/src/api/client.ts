@@ -25,6 +25,8 @@ import type {
   ModelServiceStatus,
   MusicSection,
   MusicStructure,
+  ProjectAssetItem,
+  ProjectAssetLibraryResponse,
   ProjectDetailResponse,
   ProjectSummary,
   PromptCoCreateResponse,
@@ -102,6 +104,59 @@ export const studioApi = {
     request<ProjectSummary[]>(`/api/projects?include_archived=${includeArchived ? 'true' : 'false'}`),
   getProject: (slug: string) => request<ProjectDetailResponse>(`/api/projects/${slug}`),
 
+  getProjectAssets: (slug: string) =>
+    request<ProjectAssetLibraryResponse>(`/api/projects/${slug}/assets`),
+
+  uploadProjectAssets: (
+    slug: string,
+    filesInput: File | File[],
+    options: {
+      autoUpscale?: boolean
+      label?: string
+      role?: RefRole
+      description?: string
+      aliases?: string[]
+      enabled?: boolean
+    } = {},
+  ) => {
+    const form = new FormData()
+    for (const file of Array.isArray(filesInput) ? filesInput : [filesInput]) {
+      form.append('files', file)
+    }
+    form.append('auto_upscale', (options.autoUpscale ?? true) ? 'true' : 'false')
+    form.append('enabled', (options.enabled ?? true) ? 'true' : 'false')
+    if (options.label) form.append('label', options.label)
+    if (options.role) form.append('role', options.role)
+    if (options.description) form.append('description', options.description)
+    if (options.aliases?.length) form.append('aliases', options.aliases.join('，'))
+    return request<ProjectAssetLibraryResponse>(`/api/projects/${slug}/assets/upload`, {
+      method: 'POST',
+      body: form,
+    })
+  },
+
+  updateProjectAsset: (
+    slug: string,
+    assetId: string,
+    payload: Partial<Pick<ProjectAssetItem, 'label' | 'role' | 'description' | 'aliases' | 'enabled'>> & {
+      move?: 'up' | 'down'
+    },
+  ) =>
+    request<ProjectAssetLibraryResponse>(
+      `/api/projects/${slug}/assets/${encodeURIComponent(assetId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  deleteProjectAsset: (slug: string, assetId: string) =>
+    request<ProjectAssetLibraryResponse>(
+      `/api/projects/${slug}/assets/${encodeURIComponent(assetId)}`,
+      { method: 'DELETE' },
+    ),
+
   createProject: async (form: FormData) =>
     request<{ project: ProjectDetailResponse['project']; brief: BriefConfig }>('/api/projects', {
       method: 'POST',
@@ -113,6 +168,16 @@ export const studioApi = {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
+    }),
+
+  replaceProjectMedia: (slug: string, form: FormData) =>
+    request<{
+      project: ProjectDetailResponse['project']
+      archive: string
+      requires_analysis: boolean
+    }>(`/api/projects/${slug}/replace-media`, {
+      method: 'POST',
+      body: form,
     }),
 
   deleteProject: (slug: string) =>

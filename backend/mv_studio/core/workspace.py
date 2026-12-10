@@ -18,6 +18,8 @@ from mv_studio.schemas import (
     ModeConfig,
     MusicSection,
     MusicStructure,
+    ProjectAssetDocument,
+    ProjectAssetItem,
     ProjectConfig,
     ProjectSummary,
     PromptCoCreateSession,
@@ -346,7 +348,7 @@ class WorkspaceManager:
             counter += 1
 
         pdir = self.project_dir(candidate)
-        for sub in ("audio", "analysis", "script/variants", "refs", "keyframes", "videos", "exports", "eval"):
+        for sub in ("audio", "analysis", "script/variants", "refs", "assets", "keyframes", "videos", "exports", "eval"):
             (pdir / sub).mkdir(parents=True, exist_ok=True)
 
         audio_rel: str | None = None
@@ -385,6 +387,106 @@ class WorkspaceManager:
         self.save_project_config(cfg)
         self.save_brief(candidate, brief_obj)
         return cfg
+
+    def replace_project_media(
+        self,
+        slug: str,
+        *,
+        audio_filename: str | None = None,
+        audio_bytes: bytes | None = None,
+        lyrics_filename: str | None = None,
+        lyrics_text: str | None = None,
+        keep_lyrics: bool = False,
+    ) -> tuple[ProjectConfig, str]:
+        """Replace song and/or lyrics, archiving every song-dependent production artifact."""
+        cfg = self.get_project(slug)
+        if audio_bytes is not None and (not audio_filename or not audio_bytes):
+            raise ValueError("上传的音频文件为空。")
+        if audio_bytes is None and lyrics_text is None:
+            raise ValueError("请至少选择新歌曲、上传或粘贴新歌词，或选择清除歌词。")
+
+        pdir = self.project_dir(slug)
+        previous_audio_rel = cfg.audio_file
+        previous_lyrics_rel = cfg.lyrics_file
+        preserve_lyrics = keep_lyrics or audio_bytes is None
+
+        if audio_bytes is None:
+            if not previous_audio_rel:
+                raise ValueError("当前项目没有可保留的歌曲，请同时上传新歌曲。")
+            if not (pdir / previous_audio_rel).is_file():
+                raise FileNotFoundError("当前项目的歌曲文件缺失，请同时上传新歌曲。")
+        if preserve_lyrics and previous_lyrics_rel and not (pdir / previous_lyrics_rel).is_file():
+            raise FileNotFoundError("当前项目的歌词文件缺失，请上传新歌词或选择清除歌词。")
+
+        archive_parent = pdir / "song_replacements"
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        archive_dir = archive_parent / stamp
+        suffix = 2
+        while archive_dir.exists():
+            archive_dir = archive_parent / f"{stamp}-{suffix}"
+            suffix += 1
+        archive_dir.mkdir(parents=True)
+
+        for name in ("project.json", "brief.yaml"):
+            src = pdir / name
+            if src.is_file():
+                shutil.copy2(src, archive_dir / name)
+
+        dependent_dirs = ("audio", "analysis", "script", "refs", "keyframes", "videos", "exports", "eval")
+        for name in dependent_dirs:
+            src = pdir / name
+            if src.exists():
+                shutil.move(str(src), str(archive_dir / name))
+        for name in ("brief_cocreate_history.json",):
+            src = pdir / name
+            if src.is_file():
+                shutil.move(str(src), str(archive_dir / name))
+
+        for sub in ("audio", "analysis", "script/variants", "refs", "assets", "keyframes", "videos", "exports", "eval"):
+            (pdir / sub).mkdir(parents=True, exist_ok=True)
+
+        if audio_bytes is not None and audio_filename:
+            audio_rel = f"audio/{Path(audio_filename).name}"
+            (pdir / audio_rel).write_bytes(audio_bytes)
+        else:
+            assert previous_audio_rel is not None
+            audio_rel = previous_audio_rel
+            shutil.copy2(archive_dir / previous_audio_rel, pdir / previous_audio_rel)
+
+        lyrics_rel: str | None = None
+        if lyrics_text is not None:
+            if lyrics_text.strip():
+                fallback_name = Path(previous_lyrics_rel).name if previous_lyrics_rel else "lyrics.txt"
+                lyrics_name = Path(lyrics_filename).name if lyrics_filename else fallback_name
+                lyrics_rel = f"audio/{lyrics_name}"
+                atomic_write_text(pdir / lyrics_rel, lyrics_text)
+        elif preserve_lyrics and previous_lyrics_rel:
+            lyrics_rel = previous_lyrics_rel
+            shutil.copy2(archive_dir / previous_lyrics_rel, pdir / previous_lyrics_rel)
+
+        cfg.audio_file = audio_rel
+        cfg.lyrics_file = lyrics_rel
+        cfg.active_variant = None
+        cfg.stage_locks = StageLocks()
+        self.save_project_config(cfg)
+
+        atomic_write_text(
+            archive_dir / "replacement.json",
+            json.dumps(
+                {
+                    "replaced_at": utc_now_iso(),
+                    "previous_audio_file": previous_audio_rel,
+                    "previous_lyrics_file": previous_lyrics_rel,
+                    "new_audio_file": cfg.audio_file,
+                    "new_lyrics_file": cfg.lyrics_file,
+                    "audio_replaced": audio_bytes is not None,
+                    "lyrics_preserved": bool(lyrics_rel and lyrics_text is None),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+        )
+        return cfg, str(archive_dir.relative_to(pdir))
 
     def get_project(self, slug: str) -> ProjectConfig:
         pdir = self.project_dir(slug)
@@ -648,6 +750,22 @@ class WorkspaceManager:
         if path.is_file():
             path.unlink()
         return StoryboardCoCreateSession()
+
+    def load_project_assets(self, slug: str) -> list[ProjectAssetItem]:
+        """Load reusable project-level visual assets in their explicit binding order."""
+        pdir = self.project_dir(slug)
+        path = pdir / "assets" / "project_assets.json"
+        if not path.is_file():
+            return []
+        doc = ProjectAssetDocument.model_validate_json(path.read_text(encoding="utf-8"))
+        return doc.assets
+
+    def save_project_assets(self, slug: str, assets: list[ProjectAssetItem]) -> list[ProjectAssetItem]:
+        pdir = self.project_dir(slug)
+        path = pdir / "assets" / "project_assets.json"
+        doc = ProjectAssetDocument(assets=assets)
+        atomic_write_text(path, doc.model_dump_json(indent=2))
+        return doc.assets
 
     def load_reference_plan(self, slug: str) -> ReferencePlanDocument | None:
         pdir = self.project_dir(slug)
